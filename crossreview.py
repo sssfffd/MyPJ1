@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-crossreview - 크로스 레포 횡전개 코드리뷰 비교 (내부 로직 전부. 화면은 ui.py)
+crossreview - 크로스 레포 횡전개 코드리뷰 비교 (내부 로직 전부. 화면은 ui.html)
 
-    python ui.py                  실행 (화면)
+    python crossreview.py         실행 -> 프로그램 창이 열린다 (Edge/Chrome 앱 모드 창, 이 PC 에서만 동작)
     python crossreview.py build   실행 파일 빌드 -> dist/crossreview.exe   (빌드하는 PC 에 PyInstaller 필요)
 
 표준 라이브러리와 git 만 사용한다.
@@ -25,7 +25,9 @@ crossreview - 크로스 레포 횡전개 코드리뷰 비교 (내부 로직 전�
     6. 규칙 기반 비교
     7. AI 검증
     8. 저장 / 보고서
-    9. 빌드
+    9. diff 화면용 정렬
+    10. 프로그램 창 (화면 서버 + 앱 창)
+    11. 빌드 / 실행
 """
 
 import datetime
@@ -1465,7 +1467,417 @@ details{margin:4px 0}summary{cursor:pointer;color:#555}</style></head><body>"""]
 
 
 # =============================================================================
-# 9. 빌드
+# 9. diff 화면용 정렬 (원본/횡전개 hunk 를 줄 단위로 나란히)
+# =============================================================================
+
+def _numbered(h):
+    if h is None:
+        return []
+    out, old, new = [], h["old_start"], h["new_start"]
+    for l in h["lines"]:
+        p, text = l[:1], l[1:]
+        if p == "\\":
+            continue
+        if p == "-":
+            out.append([old, p, text])
+            old += 1
+        elif p == "+":
+            out.append([new, p, text])
+            new += 1
+        else:
+            out.append([new, " ", text])
+            old += 1
+            new += 1
+    return out
+
+
+def _char_diff(a, b):
+    """a 기준으로 b 와 다른 글자 구간 -> [[조각, 다름 여부]]"""
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if i2 > i1:
+            out.append([a[i1:i2], op != "equal"])
+    return out or [[a, False]]
+
+
+def diff_view(result, k):
+    """파일 하나의 항목별 나란히 보기 데이터.
+    -> [{"id", "final", "rule", "score", "sh", "th", "rows": [{"l": [번호, 기호, 글자] | None, "r": ..., "lm", "rm", "lx", "rx"}]}]
+       lm/rm: 상대편에 없는 변경(노랑), lx/rx: 달라진 글자 구간(주황)"""
+    p = result["pairs"][k]
+    s = dict(load_settings(), **dict((a, b) for a, b in result["options"].items() if b is not None))
+    na = Normalizer(s, "source", result["source"].get("id"))
+    nb = Normalizer(s, "target", result["target"].get("id"))
+    out = []
+    for it in p["items"]:
+        sh = p["source"]["hunks"][it["s"]] if (p["source"] and it["s"] is not None) else None
+        th = p["target"]["hunks"][it["t"]] if (p["target"] and it["t"] is not None) else None
+        a, b = _numbered(sh), _numbered(th)
+        ka = [x[1] + na.line(x[2]) for x in a]
+        kb = [x[1] + nb.line(x[2]) for x in b]
+        rows = []
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ka, kb, autojunk=False).get_opcodes():
+            if op == "equal":
+                rows += [(a[i1 + n], b[j1 + n], "eq") for n in range(i2 - i1)]
+            elif op == "replace":
+                rows += [(a[i1 + n] if i1 + n < i2 else None, b[j1 + n] if j1 + n < j2 else None, "rep")
+                         for n in range(max(i2 - i1, j2 - j1))]
+            elif op == "delete":
+                rows += [(a[n], None, "del") for n in range(i1, i2)]
+            else:
+                rows += [(None, b[n], "ins") for n in range(j1, j2)]
+        view = []
+        for l, r, kind in rows:
+            row = {"l": l, "r": r}
+            for me, other, key in ((l, r, "l"), (r, l, "r")):
+                if me is None:
+                    continue
+                row[key + "m"] = me[1] in "+-" and (kind != "eq" and (other is None or other[1] != me[1]))
+                if kind == "rep" and other is not None and me[1] in "+-" and other[1] == me[1]:
+                    row[key + "x"] = _char_diff(me[2], other[2])
+            view.append(row)
+        out.append({"id": it["id"], "final": it["final"], "rule": it["rule"], "score": it["score"],
+                    "type": it["type"], "sh": sh["header"] if sh else None, "th": th["header"] if th else None,
+                    "rows": view})
+    return out
+
+
+# =============================================================================
+# 10. 프로그램 창
+#     이 PC 안에서만(127.0.0.1) 동작하는 작은 서버를 띄우고, 화면(ui.html)을 Edge/Chrome 의
+#     '앱 모드' 창(주소창 없는 독립 창)으로 연다. 창을 닫으면 프로그램도 끝난다.
+#     화면 -> 서버 호출: POST /api/<이름> (JSON). 실행할 때마다 바뀌는 토큰이 있어야 응답한다.
+# =============================================================================
+
+import secrets  # noqa: E402
+import uuid  # noqa: E402
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
+
+TOKEN = secrets.token_urlsafe(24)
+_jobs = {}
+_results = {}
+_last_ping = [0.0]
+
+
+def _repo(path):
+    path = os.path.normpath((path or u"").strip())
+    if not path or not os.path.exists(os.path.join(path, ".git")):
+        raise UserError(u"git 레포 폴더가 아닙니다: %s" % path)
+    return path
+
+
+def _merged(opts):
+    s = load_settings()
+    s.update(dict((k, v) for k, v in (opts or {}).items() if v is not None))
+    return s
+
+
+def _result(folder):
+    r = _results.get(folder)
+    if r is None:
+        r = _results[folder] = load_result(folder)
+    return r
+
+
+def _run_job(fn):
+    """오래 걸리는 작업(비교/AI)은 백그라운드로 돌리고 화면은 /api/job 으로 진행 상황을 본다."""
+    jid = uuid.uuid4().hex
+    job = _jobs[jid] = {"msg": u"시작...", "frac": 0.0, "done": False, "error": None, "result": None,
+                        "cancel": threading.Event()}
+
+    def progress(msg, frac=None):
+        job["msg"] = msg
+        if frac is not None:
+            job["frac"] = frac
+
+    def run():
+        try:
+            job["result"] = fn(progress, job["cancel"])
+        except UserError as e:
+            job["error"] = u"%s" % e
+        except Exception as e:                       # noqa - 화면에 그대로 보여준다
+            job["error"] = u"%s: %s" % (type(e).__name__, e)
+        job["done"] = True
+    threading.Thread(target=run, daemon=True).start()
+    return {"job": jid}
+
+
+def api_init(req):
+    s = load_settings()
+    repos = find_repos(s["repo_roots"])
+    state = load_state()
+    extra = [p for p in state.get("extra_repos", []) if os.path.exists(os.path.join(p, ".git"))]
+    return {"repos": list(dict.fromkeys(extra + repos)), "state": state,
+            "defaults": {"ignore_id": s["ignore_id"], "use_ai": s["use_ai"], "exclude": s["exclude"]},
+            "runs": [os.path.basename(p) for p in list_runs(30)], "output_dir": s["output_dir"],
+            "settings_file": SETTINGS_FILE}
+
+
+def api_search(req):
+    return search(_repo(req.get("repo")), req.get("query"), _merged(req.get("options")))
+
+
+def api_plan(req):
+    return plan_case(_repo(req.get("repo")), req["candidate"], _merged(req.get("options")))
+
+
+def api_preview(req):
+    x = extract(_repo(req.get("repo")), req["plan"], req.get("selected"), _merged(req.get("options")))
+    return {"method": x["method"], "patch": x["patch"]}
+
+
+def api_compare(req):
+    for side in ("source", "target"):
+        req[side]["repo"] = _repo(req[side].get("repo"))
+
+    def fn(progress, cancel):
+        r = compare(req["source"], req["target"], req.get("options"), progress, cancel)
+        _results[r["folder"]] = r
+        return {"run": os.path.basename(r["folder"])}
+    return _run_job(fn)
+
+
+def api_review(req):
+    r = _result(_run_path(req.get("run")))
+    k = int(req.get("index", -1))
+    if not 0 <= k < len(r["pairs"]):
+        raise UserError(u"잘못된 파일 번호입니다.")
+    extra = u"\n".join(x for x in ((r["options"].get("extra") or u"").strip(), (req.get("extra") or u"").strip()) if x)
+
+    def fn(progress, cancel):
+        progress(u"AI 다시 검증 중... %s" % pair_name(r["pairs"][k]))
+        review_pair_ai(r, k, extra, _merged(r["options"]), cancel)
+        return {"run": os.path.basename(r["folder"])}
+    return _run_job(fn)
+
+
+def api_job(req):
+    job = _jobs.get(req.get("job"))
+    if job is None:
+        raise UserError(u"작업을 찾을 수 없습니다.")
+    out = dict((k, job[k]) for k in ("msg", "frac", "done", "error", "result"))
+    if job["done"]:
+        _jobs.pop(req.get("job"), None)
+    return out
+
+
+def api_cancel(req):
+    job = _jobs.get(req.get("job"))
+    if job:
+        job["cancel"].set()
+    return {}
+
+
+def _run_path(name):
+    if not re.match(r"^[\w\-]+$", name or ""):
+        raise UserError(u"잘못된 결과 이름입니다.")
+    return os.path.join(load_settings()["output_dir"], name)
+
+
+def api_result(req):
+    path = _run_path(req.get("run"))
+    _results.pop(path, None) if req.get("reload") else None
+    r = _result(path)
+    return dict((k, v) for k, v in r.items() if k != "pairs") if req.get("light") else r
+
+
+def api_diffview(req):
+    return {"items": diff_view(_result(_run_path(req.get("run"))), int(req.get("index", 0)))}
+
+
+def api_prompts(req):
+    r = _result(_run_path(req.get("run")))
+    k = int(req.get("index", 0))
+    ai = r["pairs"][k]["ai"]
+    prompts = ai.get("prompts") or [u for u, _ in build_prompts(r, k, r["options"].get("extra"), _merged(r["options"]))]
+    return {"system": SYSTEM_PROMPT, "prompts": prompts, "answers": ai.get("answers") or [],
+            "sent": bool(ai.get("prompts"))}
+
+
+def api_state(req):
+    state = load_state()
+    state.update(req.get("state") or {})
+    save_state(state)
+    return {}
+
+
+def api_open(req):
+    what = req.get("what")
+    if what == "settings":
+        load_settings()
+        path = SETTINGS_FILE
+    elif what == "report":
+        path = os.path.join(_run_path(req.get("run")), "report.html")
+    elif what == "run":
+        path = _run_path(req.get("run"))
+    else:
+        path = load_settings()["output_dir"]
+        if not os.path.isdir(path):
+            os.makedirs(path)
+    open_path(path)
+    return {}
+
+
+def api_pick_folder(req):
+    """폴더 선택 창 (별도 프로세스의 tkinter 창). 고른 경로를 돌려준다."""
+    out = os.path.join(tempfile.mkdtemp(prefix="crossreview-"), "pick.txt")
+    cmd = [sys.executable] + ([] if getattr(sys, "frozen", False) else [os.path.abspath(__file__)])
+    try:
+        subprocess.run(cmd + ["--pick-folder", out, req.get("initial") or u""], timeout=600)
+        with io.open(out, encoding="utf-8") as fp:
+            path = fp.read().strip()
+    except (OSError, subprocess.TimeoutExpired):
+        path = u""
+    finally:
+        shutil.rmtree(os.path.dirname(out), ignore_errors=True)
+    if path:
+        state = load_state()
+        extra = state.setdefault("extra_repos", [])
+        path = os.path.normpath(path)
+        if path not in extra:
+            extra.insert(0, path)
+        save_state(state)
+    return {"path": path}
+
+
+def api_ping(req):
+    _last_ping[0] = time.time()
+    return {}
+
+
+API = {"init": api_init, "search": api_search, "plan": api_plan, "preview": api_preview,
+       "compare": api_compare, "review": api_review, "job": api_job, "cancel": api_cancel,
+       "result": api_result, "diffview": api_diffview, "prompts": api_prompts, "state": api_state,
+       "open": api_open, "pick_folder": api_pick_folder, "ping": api_ping}
+
+
+def open_path(path):
+    if os.name == "nt":
+        os.startfile(path)                               # noqa
+    else:
+        subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def read_ui():
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    with io.open(os.path.join(base, "ui.html"), encoding="utf-8") as fp:
+        return fp.read()
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "crossreview"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _send(self, code, body, ctype):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _host_ok(self):
+        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        return host in ("127.0.0.1", "localhost")
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if not self._host_ok() or path != "/" or query != "t=" + TOKEN:
+            return self._send(403, b"forbidden", "text/plain")
+        try:
+            page = read_ui().replace("__TOKEN__", TOKEN)
+        except OSError:
+            return self._send(500, u"ui.html 을 찾을 수 없습니다.".encode("utf-8"), "text/plain; charset=utf-8")
+        self._send(200, page.encode("utf-8"), "text/html; charset=utf-8")
+
+    def do_POST(self):
+        if not self._host_ok() or self.headers.get("X-Token") != TOKEN:
+            return self._send(403, b"forbidden", "text/plain")
+        fn = API.get(self.path[len("/api/"):]) if self.path.startswith("/api/") else None
+        if fn is None:
+            return self._send(404, b"not found", "text/plain")
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            res = fn(json.loads(self.rfile.read(length).decode("utf-8") or "{}"))
+        except UserError as e:
+            res = {"error": u"%s" % e}
+        except Exception as e:                           # noqa
+            res = {"error": u"%s: %s" % (type(e).__name__, e)}
+        self._send(200, json.dumps(res, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+
+
+def find_browser():
+    """앱 모드 창을 띄울 브라우저 (Edge 우선, 없으면 Chrome)."""
+    cands = []
+    for env in ("ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"):
+        root = os.environ.get(env)
+        if root:
+            cands += [os.path.join(root, "Microsoft", "Edge", "Application", "msedge.exe"),
+                      os.path.join(root, "Google", "Chrome", "Application", "chrome.exe")]
+    cands += ["/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+              "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+    for name in ("msedge", "microsoft-edge", "google-chrome", "chromium", "chromium-browser", "chrome"):
+        found = shutil.which(name)
+        if found:
+            cands.append(found)
+    return next((c for c in cands if os.path.isfile(c)), None)
+
+
+def run_app():
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)          # 빈 포트 자동 선택, 이 PC 에서만 접속 가능
+    url = "http://127.0.0.1:%d/?t=%s" % (server.server_address[1], TOKEN)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    browser, proc = find_browser(), None
+    if browser:
+        profile = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"), ".crossreview", "window")
+        try:
+            proc = subprocess.Popen([browser, "--app=" + url, "--user-data-dir=" + profile,
+                                     "--window-size=1440,920", "--no-first-run", "--no-default-browser-check",
+                                     "--disable-extensions", "--disable-sync", "--disable-features=Translate"])
+        except OSError:
+            proc = None
+    if proc is None:
+        import webbrowser
+        webbrowser.open(url)
+
+    # 창이 닫히면 종료: 브라우저 프로세스가 끝나거나, 화면의 신호(ping)가 끊기면
+    started = time.time()
+    while True:
+        time.sleep(1)
+        if any(not j["done"] for j in _jobs.values()):
+            continue
+        if proc is not None and proc.poll() is not None:
+            if time.time() - started > 5:
+                break
+            proc = None                                  # 이미 떠 있던 브라우저에 넘겨짐 -> 신호로 판단
+        if proc is None:
+            last = _last_ping[0]
+            if (last and time.time() - last > 90) or (not last and time.time() - started > 180):
+                break
+    server.shutdown()
+    return 0
+
+
+def pick_folder(out, initial):
+    import tkinter
+    from tkinter import filedialog
+    root = tkinter.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    path = filedialog.askdirectory(parent=root, title=u"git 레포 폴더 선택", initialdir=initial or None)
+    root.destroy()
+    with io.open(out, "w", encoding="utf-8") as fp:
+        fp.write(path or u"")
+    return 0
+
+
+# =============================================================================
+# 11. 빌드 / 실행
 # =============================================================================
 
 def build():
@@ -1476,8 +1888,9 @@ def build():
     except ImportError:
         print(u"PyInstaller 가 없습니다. 빌드하는 PC 에서: pip install pyinstaller")
         return 1
-    pyinstaller.run([os.path.join(here, "ui.py"), "--onefile", "--windowed", "--name", "crossreview",
-                     "--paths", here,
+    pyinstaller.run([os.path.join(here, "crossreview.py"), "--onefile", "--windowed", "--name", "crossreview",
+                     "--add-data", os.path.join(here, "ui.html") + os.pathsep + ".",
+                     "--hidden-import", "tkinter", "--hidden-import", "tkinter.filedialog",
                      "--distpath", os.path.join(here, "dist"),
                      "--workpath", os.path.join(here, "build"),
                      "--specpath", os.path.join(here, "build"),
@@ -1486,7 +1899,14 @@ def build():
     return 0
 
 
+def main():
+    args = sys.argv[1:]
+    if args == ["build"]:
+        return build()
+    if args[:1] == ["--pick-folder"]:
+        return pick_folder(args[1], args[2] if len(args) > 2 else u"")
+    return run_app()
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] == ["build"]:
-        sys.exit(build())
-    print(__doc__)
+    sys.exit(main())
