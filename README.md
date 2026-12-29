@@ -1,89 +1,93 @@
-# crossreview — 횡전개 코드 리뷰
+# crossreview - 크로스 레포 횡전개 코드리뷰
 
-동일한 기능을 다른 버전/레포/브랜치에 다시 개발(횡전개)했을 때,
-원본 쪽 변경과 대상 쪽 변경을 웹 화면에서 나란히 비교하고 LLM 에 리뷰를 맡기는 도구입니다.
-
-```
-crossreview.pyz  실행 파일 (이것만 있으면 실행됨)
-crossreview.py   내부 로직 전부 (git / diff / 비교 / 저장 / 웹 서버 / 빌드)
-ui.html          화면
-```
-
-표준 라이브러리 + git 만 사용합니다 (Python 3.7 이상).
-
-## 실행
-
-```bash
-python crossreview.pyz       # Windows 는 crossreview.pyz 더블클릭
-```
-
-실행하면 브라우저에 화면이 열리고, 콘솔에 접속 주소가 나옵니다. 다른 PC 에서는 `http://이PC의IP:8765/` 로 접속합니다.
-결과 폴더와 settings.json 은 crossreview.pyz 와 같은 폴더에 생깁니다.
+A 레포에서 개발한 기능(원본)과 B 레포에 같은 내용을 옮긴 작업(횡전개)의 **브랜치 전체 누적 diff** 를 비교해서,
+원본 개발 내용이 횡전개에 누락 없이 적용됐는지 판정하는 데스크톱 프로그램입니다.
+표준 라이브러리 + git 만 사용합니다 (화면은 tkinter).
 
 ```
-crossreview 실행 중   (종료: Ctrl+C 또는 이 창 닫기)
-  이 PC      : http://127.0.0.1:8765/
-  다른 PC    : http://192.168.0.15:8765/
+crossreview.py   내부 로직 전부 (검색 · diff 추출 · 규칙 비교 · AI 검증 · 저장 · 빌드)
+ui.py            화면
 ```
 
-개발 중에는 빌드 없이 `python crossreview.py` 로 바로 실행할 수 있습니다.
+## 실행 / 빌드
 
-## 빌드
-
-```bash
-python crossreview.py build
+```
+python ui.py                   실행
+python crossreview.py build    dist/crossreview.exe 빌드 (콘솔 창 없는 단일 exe)
 ```
 
-- `crossreview.pyz` — 항상 만들어집니다 (crossreview.py + ui.html 을 묶은 실행 파일, 표준 라이브러리 zipapp)
-- `dist/crossreview.exe` — PyInstaller 가 설치된 PC 에서 빌드하면 함께 만들어집니다 (Python 없는 PC 용)
+- 빌드하는 PC 에만 PyInstaller 가 필요합니다 (`pip install pyinstaller`). exe 를 쓰는 PC 는 git 만 있으면 됩니다.
+- exe 옆에 `settings.json`(처음 실행 시 기본값으로 생성), `state.json`(마지막 입력값), `crossreview_out/`(결과)이 생깁니다.
 
-## 화면 사용법
+## 사용 방법
 
-1. 원본 / 대상 **레포**를 고릅니다. 작업 브랜치와 기준 브랜치는 자동으로 선택됩니다.
-2. **비교**를 누릅니다. 선택 영역은 한 줄로 접히고 결과 화면이 나옵니다.
-3. **차이 있는 파일 모두 리뷰** (또는 파일을 골라 **이 파일 리뷰**)
+1. **① 원본 건**: 레포를 고르고 건 ID(예: `ABC-101`)를 검색 → 후보가 자동 선택됨
+2. **② 횡전개 건**: 같은 방식
+3. **[비교 시작]**
 
-화면 구성
-- 가운데 위 (메인): **코드 리뷰 결과**. 왼쪽 맨 위 **전체 리뷰 보고서**를 누르면 모든 파일의 리뷰를 한 번에 봅니다.
-  보고서에서 파일 제목을 누르면 그 파일의 리뷰 + 변경 코드로 이동합니다.
-- 가운데 아래: **변경 코드** 원본/대상 나란히. 노란 줄 = 반대쪽에 없는 변경, 주황 글자 = 실제로 달라진 부분.
-  "▼ 다음 차이"(n / p) 로 노란 줄만 따라가기. 경계선을 드래그해 리뷰/코드 높이 조절.
-- 왼쪽: 파일 목록 (✔ = 리뷰 완료), ↑↓ 로 이동
-- 리뷰 위의 **추가 요청** 칸: 이번 리뷰에 덧붙일 요청 (선택)
-- 상단 **✎ 프롬프트**: LLM 에 보낼 프롬프트 편집. **보낸 프롬프트**: 실제로 보낸 내용 확인
-- 상단 **⚙ 설정**: 레포를 찾을 폴더, 결과 저장 폴더 (실행한 PC 에서만 변경 가능)
+검색어에는 건 ID · 브랜치명 · 머지 커밋 sha · PR 번호(`#12`) 무엇이든 넣을 수 있습니다.
+브랜치가 남아 있는지, 머지 커밋이 무엇인지, 어떤 방식으로 diff 를 뽑을지는 프로그램이 판단합니다.
 
-## 비교 방식
+- **상세 설정** (접혀 있음, 안 열어도 됨): 건 ID 문자열 차이 무시, 파일 제외 패턴(`*.md, test/*`), AI 검증 켜기/끄기, AI 추가 요청
+- **커밋 단위 선택 (고급)** (접혀 있음): 브랜치 안의 커밋을 골라 그 커밋들의 누적 diff 로 비교. 주의 사항은 화면에 표시
+- 결과 화면: 왼쪽 전체 판정 + 파일 목록, 오른쪽 위 리뷰 결과(항목별 판정 · AI 의견), 오른쪽 아래 원본 ↔ 횡전개 diff
+  - diff 색: 초록 추가 / 빨강 삭제 / **노랑 상대편에 없는 변경** / **주황 달라진 글자**
+  - 파일마다 "이 파일 AI 다시 검증"(추가 요청 입력 가능), "보낸 프롬프트"(요청/응답 원문)
 
-각 쪽에서 `git diff 기준브랜치...작업브랜치` — 기준 브랜치에서 갈라진 지점부터 작업 브랜치까지의 변경 전체입니다.
-작업 브랜치에 커밋이 여러 개여도 PR 전체가 한 번에 잡힙니다.
-원본과 대상 파일은 같은 경로, 없으면 같은 파일명(양쪽에 하나뿐일 때)으로 짝짓습니다.
+## diff 추출 방식 (자동 선택)
 
-브랜치 자동 선택 규칙
-- 기준: `origin/HEAD` 가 가리키는 브랜치 → `origin/main` → `origin/master` → `main` → `master` → `develop`
-- 작업: 현재 체크아웃된 브랜치. 이미 기준에 다 들어간 브랜치(main 등)가 체크아웃돼 있으면 기준에 아직 머지되지 않은 가장 최근 브랜치
+| 상황 | 방식 |
+|---|---|
+| 브랜치가 있고 아직 머지 전 | (a) `git diff $(git merge-base <기준> <브랜치>)..<브랜치>` |
+| 브랜치가 삭제됨 (머지 커밋 M) | (b) `git diff M^1..M` |
+| squash 머지 / 단일 커밋 | (b) `git diff C^..C` |
+| 같은 브랜치가 여러 번 머지됨, 머지 후 재커밋 | 머지별 `M^1..M` + 미머지 구간을 **임시 인덱스에서 차례로 적용해 하나의 누적 diff** 로 만듦 (작업 폴더는 건드리지 않음). 실패하면 구간별 diff 를 합침 |
+| PR 번호 | ① 기준 브랜치 머지 메시지의 `pull request #N` → ② Bitbucket REST API (환경 변수 `BITBUCKET_TOKEN`) → ③ Bitbucket Server PR ref `refs/pull-requests/N/from` |
+| fast-forward 로 머지됨 | 분기점을 알 수 없으므로 커밋 단위 선택 (건 ID 가 있는 커밋을 미리 선택) |
+
+- 기준 브랜치는 `settings.json` 의 `base_branches`(기본 master, main, develop) 중 **분기점이 가장 가까운 것**을 고릅니다.
+- 머지 메시지는 Bitbucket Server(`Merge pull request #N in P/r from feature/x to master`), Bitbucket Cloud(`Merged in feature/x (pull request #N)`), git 기본(`Merge branch 'feature/x'`) 형식을 인식합니다.
+- 기준 브랜치에서 feature 로 받아온 변경(master → feature 머지)은 자동으로 빠집니다. feature 브랜치에 직접 올라온 다른 건의 커밋은 빠지지 않으므로, 커밋 메시지에 건 ID 가 없는 커밋이 있으면 경고합니다.
+
+## 비교 규칙 (AI 호출 전, 로컬)
+
+1. **파일 매칭**: 경로 동일 → 정규화 경로 일치(`path_rules`, 건 ID 치환) → 파일명 일치 → 변경 내용 유사도
+2. **hunk 매칭**: 같은 파일 안에서 라인 번호와 무관하게 유사도로 1:1 매칭 (`hunk_match_threshold`)
+3. **내용 유사도**: 동일 / 유사 / 누락(원본에만) / 추가(횡전개에만). 남은 hunk 는 다른 파일까지 찾아 "위치 이동 가능성" 표시
+
+정규화: 건 ID(`ABC-101` = `abc_101`), 공백, `content_rules`(패키지명 등 레포 환경 차이).
+
+## AI 검증
+
+- 파일 하나의 hunk 들을 하나의 프롬프트로 묶어 보냄. `max_prompt_chars` 를 넘으면 항목 단위로 나눠 보냄
+- 시스템 프롬프트 고정 (`SYSTEM_PROMPT`): 정상 / 누락 / 변경 / 추가(사유 추정), JSON 응답
+- 타임아웃(`ai_timeout_sec`) · 재시도(`ai_retries`) · 실패 시 규칙 결과로 대체하고 **"AI 검증 미수행"** 표시
+- 호출 이력: 결과 폴더의 `ai_calls.jsonl`(프롬프트/응답/오류/소요시간), `crossreview_out/ai_history.log`(요약)
+- 규칙상 전부 동일한 파일은 AI 호출 생략 (`ai_skip_identical`)
+
+**사내 AI 연결은 `crossreview.py` 의 `call_llm(system_prompt, user_prompt)` 한 곳만 구현하면 됩니다.**
 
 ## 결과 파일
 
-비교할 때마다 자동 저장됩니다. 화면의 "이전 결과…" 로 다시 열 수 있습니다.
-
 ```
-crossreview_out/20261121_072804_v1_vs_v2/
-  result.json        전체 데이터 (화면이 다시 열 때 사용)
-  source.diff        원본 전체 diff
-  target.diff        대상 전체 diff
-  llm/01_app.c.md    LLM 결과 + 보낸 프롬프트
+crossreview_out/<시각>_<원본ID>_vs_<횡전개ID>/
+    report.html      보고서 (브라우저로 열람/공유)
+    result.json      전체 결과 (화면의 '이전 결과' 로 다시 열기)
+    source.diff      원본 누적 diff
+    target.diff      횡전개 누적 diff
+    ai_calls.jsonl   AI 호출 이력
 ```
 
-## 이어서 개발할 곳 (crossreview.py)
+## settings.json 주요 항목
 
-| 위치 | 내용 |
-|---|---|
-| `call_llm(prompt)` | **사내 LLM 호출을 구현하는 곳.** 프롬프트 문자열을 받아 응답 문자열을 반환 |
-| `DEFAULT_PROMPT` / `build_prompt()` | 기본 프롬프트와 diff 를 채워 넣는 방식 |
-| `HOST` / `PORT` / `OPEN_BROWSER` | 접속 범위(다른 PC 허용 여부), 포트 |
-| `collect_diff()` | diff 를 뽑는 방식 |
-| `pair_files()` | 원본·대상 파일 짝짓기 |
-| `API` | 화면이 호출하는 API 목록 (`POST /api/<이름>`, JSON) |
-
-화면에서 쓰는 데이터 구조는 `compare()` 의 반환값(`result.json` 과 동일)입니다.
+| 키 | 기본값 | 설명 |
+|---|---|---|
+| `repo_roots` | 홈 폴더 | 이 아래의 git 레포를 목록에 표시 |
+| `base_branches` | master, main, develop | 기준 브랜치 후보 |
+| `fetch_before_search` | true | 검색 전 `git fetch` (레포당 5분에 한 번) |
+| `exclude` | `*.md`, `test/*` | 제외 패턴 기본값 |
+| `path_rules` / `content_rules` | [] | `{"side": "both\|source\|target", "from": 정규식, "to": 바꿀 값}` |
+| `hunk_match_threshold` / `identical_threshold` | 0.5 / 0.97 | 매칭 / 동일 기준 |
+| `max_prompt_chars` | 30000 | 프롬프트 1회 최대 글자수 |
+| `ai_timeout_sec` / `ai_retries` | 180 / 2 | |
+| `bitbucket_url` / `bitbucket_token_env` | "" / BITBUCKET_TOKEN | PR 번호 API 조회용 (토큰은 환경 변수로) |

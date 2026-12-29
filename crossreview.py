@@ -1,157 +1,220 @@
 # -*- coding: utf-8 -*-
 """
-crossreview - 횡전개 코드 리뷰 도구 (내부 로직 전부가 이 파일 하나에 있다)
+crossreview - 크로스 레포 횡전개 코드리뷰 비교 (내부 로직 전부. 화면은 ui.py)
 
-    python crossreview.py          실행 (브라우저 화면이 자동으로 열림)
-    python crossreview.py build    실행 파일 빌드 -> crossreview.pyz
-                                   (PyInstaller 가 설치된 PC 면 dist/crossreview.exe 도 함께)
+    python ui.py                  실행 (화면)
+    python crossreview.py build   실행 파일 빌드 -> dist/crossreview.exe   (빌드하는 PC 에 PyInstaller 필요)
 
-    python crossreview.pyz         빌드된 실행 파일 실행 (Windows 는 더블클릭)
+표준 라이브러리와 git 만 사용한다.
 
-화면은 같은 폴더의 ui.html 이다 (빌드하면 실행 파일 안에 포함). 표준 라이브러리와 git 만 사용한다.
-
-비교 방식
-    원본 레포의 [기준 브랜치 ~ 작업 브랜치] 변경과 대상 레포의 [기준 브랜치 ~ 작업 브랜치] 변경을
-    파일 단위로 짝지어 나란히 보여준다.
-    변경 = git diff 기준...작업  (기준 브랜치에서 갈라진 지점부터 작업 브랜치까지의 전체 변경.
-           작업 브랜치에 커밋이 여러 개여도 PR 전체가 한 번에 잡힌다)
+처리 흐름
+    1. 건 검색      search()          건 ID / 브랜치명 / 머지 커밋 / PR 번호 -> 후보 목록 (머지 상태 포함)
+    2. 추출 방식    plan_case()       브랜치 존재 여부를 보고 (a) 브랜치 누적 diff / (b) 머지 커밋 diff 를 자동 선택
+                                      (c) PR 번호는 머지 기록 -> Bitbucket API -> PR ref 순으로 (a)/(b) 로 바꾼다
+    3. diff 추출    extract()         구간이 여러 개(머지 후 재커밋 등)면 임시 인덱스에서 누적해 하나의 diff 로 만든다
+    4. 규칙 비교    compare()         파일 매칭(경로 정규화) -> hunk 매칭(위치 무관 유사도) -> 내용 유사도
+    5. AI 검증      review_pair_ai()  파일 단위로 hunk 를 묶어 사내 AI 에 판정 요청 (분할/재시도/타임아웃/폴백/로그)
+    6. 저장         <output_dir>/<실행ID>/ 에 result.json, report.html, source.diff, target.diff, ai_calls.jsonl
 
 코드 구성 (위에서부터)
-    1. 설정
-    2. LLM 연동          <- call_llm() 을 사내 LLM 호출로 바꾸면 된다
-    3. git / diff
-    4. 원본-대상 비교
-    5. 결과 저장
-    6. 웹 서버 (화면이 호출하는 API)
-    7. 실행 / 빌드
+    1. 설정                     settings.json (실행 파일 옆, 처음 실행 시 기본값으로 생성)
+    2. AI 연동                  <- call_llm() 을 사내 AI API 호출로 바꾸면 된다
+    3. git 기본
+    4. 건 검색 / 추출 방식 결정
+    5. diff 추출
+    6. 규칙 기반 비교
+    7. AI 검증
+    8. 저장 / 보고서
+    9. 빌드
 """
 
 import datetime
 import difflib
+import fnmatch
+import html
 import io
-import ipaddress
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
-import webbrowser
-import zipapp
-import zipfile
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 
 
 # =============================================================================
 # 1. 설정
 # =============================================================================
 
-HOST = "0.0.0.0"     # "0.0.0.0": 다른 PC 에서 http://이PC의IP:포트/ 로 접속 가능 / "127.0.0.1": 이 PC 만
-PORT = 8765          # 사용 중이면 다음 번호를 자동으로 쓴다
-OPEN_BROWSER = True  # 실행 시 브라우저 자동 열기
-
-# 실행 파일(crossreview.pyz / .exe) 또는 이 스크립트가 있는 폴더. settings.json 과 결과 폴더가 여기에 생긴다.
-_HERE = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
-PYZ = _HERE if os.path.isfile(_HERE) else None      # crossreview.pyz 안에서 실행 중이면 그 파일 경로
-APP_DIR = os.path.dirname(PYZ) if PYZ else _HERE
+APP_DIR = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__))
 SETTINGS_FILE = os.path.join(APP_DIR, "settings.json")
+STATE_FILE = os.path.join(APP_DIR, "state.json")          # 화면이 마지막 입력값을 기억하는 파일
 
-# 화면의 ⚙ 설정에서 바꿀 수 있는 값 (settings.json 에 저장, 이 PC 에서 접속했을 때만 변경 가능)
 DEFAULT_SETTINGS = {
-    "repo_roots": [os.path.expanduser("~")],          # 이 폴더들 아래의 git 레포를 목록에 보여준다
+    # --- 레포 / 브랜치 ---
+    "repo_roots": [os.path.expanduser("~")],   # 이 폴더들 아래의 git 레포를 레포 목록에 보여준다
+    "remote": "origin",
+    "base_branches": ["master", "main", "develop"],   # 기준 브랜치 후보. 브랜치마다 분기점이 가장 가까운 것을 자동 선택
+    "branch_pattern": "feature/*{id}*",        # 검색 결과에서 위에 보여줄 브랜치 이름 규칙
+    "fetch_before_search": True,               # 검색 전에 git fetch (레포당 5분에 한 번)
+    "fetch_timeout_sec": 60,
+
+    # --- 비교 규칙 ---
+    "ignore_id": True,                         # 건 ID 문자열 차이 무시 (원본 ID 와 횡전개 ID 를 같은 값으로 본다)
+    "exclude": ["*.md", "test/*"],             # 비교에서 제외할 파일. 'test/*' 는 경로 중간의 test/ 아래도 해당
+    "ignore_whitespace": True,                 # 공백 차이 무시
+    "path_rules": [                            # 경로 정규화 규칙 (정규식). side: both | source | target
+        # {"side": "source", "from": "^src/v1/", "to": "src/"},
+    ],
+    "content_rules": [                         # 내용 정규화 규칙 (정규식). 레포 환경 차이(패키지명 등) 흡수용
+        # {"side": "both", "from": "com\\.company\\.(a|b)\\.", "to": "com.company.X."},
+    ],
+    "hunk_match_threshold": 0.5,               # 이 이상이면 같은 변경으로 매칭
+    "identical_threshold": 0.97,               # 이 이상이면 '동일'
+    "file_match_threshold": 0.6,               # 경로가 달라도 변경 내용이 이 이상 비슷하면 같은 파일로 매칭
+    "cross_file_threshold": 0.75,              # 다른 파일로 옮겨간 변경 찾기
+    "diff_context": 3,
+
+    # --- AI ---
+    "use_ai": True,
+    "ai_skip_identical": True,                 # 규칙상 전부 '동일' 인 파일은 AI 호출 생략
+    "max_prompt_chars": 30000,                 # 프롬프트 1회 최대 글자수 (시스템 프롬프트 포함). 넘으면 나눠서 보낸다
+    "ai_timeout_sec": 180,
+    "ai_retries": 2,                           # 실패 시 재시도 횟수
+    "ai_retry_wait_sec": 5,
+
+    # --- Bitbucket REST (PR 번호 조회. 로컬 머지 기록에서 못 찾을 때만 사용) ---
+    "bitbucket_url": "",                       # 예) https://bitbucket.company.com  (비우면 remote 주소에서 추정)
+    "bitbucket_token_env": "BITBUCKET_TOKEN",  # 토큰을 담은 환경 변수 이름 (토큰을 이 파일에 적지 않는다)
+
+    # --- 결과 ---
     "output_dir": os.path.join(APP_DIR, "crossreview_out"),
 }
 
-DIFF_CONTEXT = 3                     # diff 앞뒤로 보여줄 줄 수
-SOURCE_ENCODINGS = ("utf-8", "cp949")  # 소스 파일 인코딩 후보 (순서대로 시도)
+SOURCE_ENCODINGS = ("utf-8", "cp949")
+
+
+def load_settings():
+    s = json.loads(json.dumps(DEFAULT_SETTINGS))
+    try:
+        with io.open(SETTINGS_FILE, encoding="utf-8") as fp:
+            s.update(json.load(fp))
+    except OSError:
+        try:
+            save_settings(s)                   # 처음 실행: 고칠 수 있게 기본값 파일을 만들어 둔다
+        except OSError:
+            pass
+    except ValueError as e:
+        raise UserError(u"settings.json 형식 오류: %s" % e)
+    return s
+
+
+def save_settings(s):
+    _write(SETTINGS_FILE, json.dumps(s, ensure_ascii=False, indent=2))
+
+
+def load_state():
+    try:
+        with io.open(STATE_FILE, encoding="utf-8") as fp:
+            return json.load(fp)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state):
+    try:
+        _write(STATE_FILE, json.dumps(state, ensure_ascii=False, indent=2))
+    except OSError:
+        pass
 
 
 # =============================================================================
-# 2. LLM 연동
+# 2. AI 연동
 # =============================================================================
 
-# 화면의 "프롬프트" 칸 기본값. 화면에서 고친 내용은 브라우저에 저장되고 요청마다 함께 넘어온다.
-# {file} {source_diff} {target_diff} {extra} 자리에 값이 채워진다.
-DEFAULT_PROMPT = u"""\
-아래는 동일한 기능을 다른 버전/레포/브랜치에 횡전개한 코드 변경입니다.
-[원본] 은 기능을 처음 개발한 쪽의 변경이고, [대상] 은 횡전개한 쪽의 변경입니다.
+# 시스템 프롬프트 (고정). 판정 기준과 응답 형식을 정한다.
+SYSTEM_PROMPT = u"""\
+당신은 횡전개(같은 기능을 다른 레포/브랜치에 옮겨 적용하는 작업) 품질을 검증하는 코드 리뷰어입니다.
+[원본] 은 기능을 처음 개발한 레포의 변경, [횡전개] 는 같은 내용을 다른 레포에 적용한 변경입니다.
+변경은 hunk(변경 블록) 단위로 주어지며, 각 항목에는 프로그램이 규칙 기반으로 매칭한 결과와 근거가 붙어 있습니다.
 
-두 변경이 동일하게 개발되었는지 검토해 주세요.
-- 원본에는 있는데 대상에서 누락된 변경
-- 다르게 구현된 부분
-- 대상에만 있는 추가 변경
-을 라인 기준으로 지적하고, 버전 차이로 인한 정당한 차이로 보이면 그렇게 표시해 주세요.
+판정 기준 (항목마다 하나를 고른다)
+- 정상: 동일한 로직이 레포 환경 차이(경로, 패키지/모듈명, 건 ID, 설정값, 주변 코드 차이 등)만큼만 다르게 적용됨
+- 누락: 원본의 로직(또는 파일)이 횡전개에 없거나 일부만 적용됨
+- 변경: 횡전개에 대응되는 변경은 있으나 로직이 다르게 바뀜 (환경 차이로 설명되지 않음)
+- 추가: 횡전개에만 있는 변경. reason 에 추가된 사유를 추정해 함께 적는다
 
-파일: {file}
+규칙 기반 매칭은 틀릴 수 있다. 매칭이 잘못됐다고 판단되면 reason 에 그렇게 적는다.
 
-[원본]
-{source_diff}
-
-[대상]
-{target_diff}
-
-{extra}"""
+응답은 아래 JSON 하나만 출력한다 (코드 블록 없이).
+{"items": [{"id": "P1", "verdict": "정상|누락|변경|추가", "reason": "한두 문장 근거"}],
+ "summary": "이 파일의 횡전개 상태에 대한 종합 의견 (마크다운 가능)"}
+"""
 
 
-def build_prompt(template, pair, source_file, target_file, extra):
-    """화면에서 받은 프롬프트 템플릿에 diff 를 채워 넣는다."""
-    values = {
-        "file": pair["source_path"] or pair["target_path"],
-        "source_diff": patch_text(source_file) or u"(원본에는 이 파일의 변경이 없음)",
-        "target_diff": patch_text(target_file) or u"(대상에는 이 파일의 변경이 없음 - 이식 누락 가능성)",
-        "extra": (u"[추가 요청]\n" + extra.strip()) if extra and extra.strip() else u"",
-    }
-    text = template or DEFAULT_PROMPT
-    for key, value in values.items():
-        text = text.replace("{" + key + "}", value)
-    return text.strip() + u"\n"
+def call_llm(system_prompt, user_prompt):
+    """★ 사내 AI API 호출을 여기에 구현한다. 응답 문자열을 돌려주면 된다.
 
-
-def call_llm(prompt):
-    """★ 사내 LLM 호출을 여기에 구현한다. 프롬프트 문자열을 받아 응답 문자열을 돌려주면 된다.
+    - 타임아웃/재시도/실패 시 폴백/호출 이력 로그는 바깥(ask_ai)에서 처리하므로 여기서는 호출만 하면 된다.
+    - 실패하면 예외를 던진다 -> 재시도 후에도 실패하면 해당 파일은 규칙 기반 결과로 대체되고 'AI 검증 미수행' 표시.
 
     예) 표준 라이브러리로 HTTP API 호출
 
-        import urllib.request
-        body = json.dumps({"model": "...", "messages": [{"role": "user", "content": prompt}]})
-        req = urllib.request.Request("http://llm.internal/v1/chat/completions", body.encode("utf-8"),
-                                     {"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=300) as r:
+        body = json.dumps({"model": "...", "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}]})
+        req = urllib.request.Request("http://ai.internal/v1/chat/completions", body.encode("utf-8"),
+                                     {"Content-Type": "application/json", "Authorization": "Bearer ..."})
+        with urllib.request.urlopen(req, timeout=170) as r:
             return json.loads(r.read().decode("utf-8"))["choices"][0]["message"]["content"]
-
-    여기서 예외를 던지면 화면에 오류 메시지로 표시된다.
     """
-    return (u"(LLM 이 아직 연결되지 않았습니다. crossreview.py 의 call_llm() 을 구현하세요.)\n\n"
-            u"전송될 프롬프트 길이: %d자 - 화면의 '보낸 프롬프트' 에서 내용을 확인할 수 있습니다." % len(prompt))
+    raise NotImplementedError(u"AI 가 아직 연결되지 않았습니다 (crossreview.py 의 call_llm() 구현 필요)")
 
 
 # =============================================================================
-# 3. git / diff
+# 3. git 기본
 # =============================================================================
 
 class UserError(Exception):
     """화면에 그대로 보여줄 오류."""
 
 
-def git(repo, *args):
-    """git 명령 실행 -> stdout(bytes). 실패하면 UserError."""
-    cmd = ["git", "-C", repo, "-c", "core.quotepath=false", "-c", "color.ui=false"] + list(args)
-    env = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat")
+def _decode(data):
+    for enc in SOURCE_ENCODINGS:
+        try:
+            return data.decode(enc)
+        except UnicodeDecodeError:
+            pass
+    return data.decode("utf-8", "replace")
+
+
+def git(repo, *args, **kw):
+    """git 명령 실행 -> stdout(bytes). 실패하면 UserError.  kw: input(bytes), env(dict), timeout(초)"""
+    cmd = ["git", "-C", repo, "-c", "core.quotepath=false", "-c", "color.ui=false",
+           "-c", "i18n.logOutputEncoding=utf-8"] + list(args)
+    env = dict(os.environ, LC_ALL="C", GIT_OPTIONAL_LOCKS="0", GIT_PAGER="cat", GIT_TERMINAL_PROMPT="0")
+    env.update(kw.get("env") or {})
     try:
-        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        p = subprocess.run(cmd, input=kw.get("input"), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           stdin=None if kw.get("input") is not None else subprocess.DEVNULL,
+                           env=env, timeout=kw.get("timeout"),
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except OSError:
         raise UserError(u"git 을 실행할 수 없습니다. git 이 설치되어 있는지 확인하세요.")
+    except subprocess.TimeoutExpired:
+        raise UserError(u"git %s 시간 초과" % " ".join(args[:2]))
     if p.returncode != 0:
-        raise UserError(u"git %s 실패: %s" % (" ".join(args[:2]), p.stderr.decode("utf-8", "replace").strip()))
+        raise UserError(u"git %s 실패: %s" % (" ".join(args[:2]), _decode(p.stderr).strip()[:500]))
     return p.stdout
 
 
-def git_lines(repo, *args):
-    out = git(repo, *args).decode("utf-8", "replace").strip()
+def git_lines(repo, *args, **kw):
+    out = _decode(git(repo, *args, **kw)).strip()
     return out.split("\n") if out else []
 
 
@@ -161,6 +224,39 @@ def git_ok(repo, *args):
         return True
     except UserError:
         return False
+
+
+def rev(repo, ref):
+    """ref -> 커밋 sha, 없으면 None."""
+    if not ref or ref.startswith("-"):
+        return None
+    try:
+        out = git_lines(repo, "rev-parse", "--verify", "--quiet", ref + "^{commit}")
+        return out[0] if out else None
+    except UserError:
+        return None
+
+
+def is_ancestor(repo, a, b):
+    return git_ok(repo, "merge-base", "--is-ancestor", a, b)
+
+
+def empty_tree(repo):
+    return git_lines(repo, "hash-object", "-t", "tree", "--stdin", input=b"")[0]
+
+
+LOG_FMT = "%H%x1f%P%x1f%an%x1f%ad%x1f%s%x1f%b%x1e"
+
+
+def log_entries(repo, *args):
+    raw = git(repo, "log", "--date=format:%Y-%m-%d %H:%M", "--format=" + LOG_FMT, *args)
+    out = []
+    for rec in _decode(raw).split("\x1e"):
+        f = rec.strip("\n").split("\x1f")
+        if len(f) >= 5:
+            out.append({"sha": f[0], "parents": f[1].split(), "author": f[2], "date": f[3],
+                        "subject": f[4], "body": f[5].strip() if len(f) > 5 else ""})
+    return out
 
 
 def find_repos(roots, max_depth=3, max_dirs=5000):
@@ -194,49 +290,413 @@ def find_repos(roots, max_depth=3, max_dirs=5000):
     return found
 
 
-def list_branches(repo):
-    """브랜치 목록 + 자동 추천. 추천 규칙:
-        기준 = origin/HEAD 가 가리키는 브랜치 > origin/main > origin/master > main > master > develop
-        작업 = 현재 브랜치. 단 현재 브랜치가 이미 기준에 다 들어가 있으면(main 을 체크아웃해 둔 경우 등)
-               기준에 아직 머지되지 않은 가장 최근 브랜치
-    """
-    def refs(namespace):
-        return [r for r in git_lines(repo, "for-each-ref", "--sort=-committerdate",
-                                     "--format=%(refname:short)", namespace)
-                if not r.endswith("/HEAD") and r != "origin"]
+_fetched = {}
 
-    remotes, locals_ = refs("refs/remotes"), refs("refs/heads")
-    current = git_lines(repo, "branch", "--show-current")
-    current = current[0] if current else None
 
-    base = None
+def fetch(repo, s):
+    """원격 최신 상태 가져오기 (레포당 5분에 한 번). 실패해도 진행하고 안내문을 돌려준다."""
+    if not s.get("fetch_before_search") or time.time() - _fetched.get(repo, 0) < 300:
+        return None
     try:
-        base = git_lines(repo, "symbolic-ref", "--short", "refs/remotes/origin/HEAD")[0]
-    except (UserError, IndexError):
-        for cand in ("origin/main", "origin/master", "main", "master", "develop"):
-            if cand in remotes or cand in locals_:
-                base = cand
+        git(repo, "fetch", s["remote"], "--quiet", timeout=s.get("fetch_timeout_sec", 60))
+        _fetched[repo] = time.time()
+        return None
+    except UserError as e:
+        _fetched[repo] = time.time()            # 실패해도 5분 동안은 다시 시도하지 않는다
+        return u"git fetch 실패 - 로컬에 있는 정보로만 검색합니다 (%s)" % e
+
+
+def base_refs(repo, s):
+    """기준 브랜치 후보 중 실제로 있는 것 (원격 브랜치 우선)."""
+    remote, out = s["remote"], []
+    for b in s["base_branches"]:
+        for cand in (remote + "/" + b, b):
+            if rev(repo, cand):
+                out.append(cand)
                 break
-
-    head, reason = current, u"현재 체크아웃된 브랜치"
-    if base and (not current or git_ok(repo, "merge-base", "--is-ancestor", current, base)):
-        candidates = git_lines(repo, "for-each-ref", "--sort=-committerdate", "--no-merged=" + base,
-                               "--format=%(refname:short)", "refs/heads", "refs/remotes")
-        candidates = [c for c in candidates if not c.endswith("/HEAD")]
-        if candidates:
-            head, reason = candidates[0], u"%s 에 아직 머지되지 않은 가장 최근 브랜치" % base
-    return {"local": locals_, "remote": remotes, "current": current,
-            "suggest": {"head": head, "base": base, "reason": reason}}
-
-
-def _decode(data):
-    for enc in SOURCE_ENCODINGS:
+    if not out:
         try:
-            return data.decode(enc)
-        except UnicodeDecodeError:
+            head = git_lines(repo, "symbolic-ref", "--short", "refs/remotes/%s/HEAD" % remote)
+            if head:
+                out.append(head[0])
+        except UserError:
             pass
-    return data.decode("utf-8", "replace")
+    return out
 
+
+def choose_base(repo, tip, bases):
+    """tip 과 분기점이 가장 가까운 기준 브랜치 -> (base, merge_base). master 가 아닐 수도 있어서."""
+    best = None
+    for b in bases:
+        mb = git_lines(repo, "merge-base", b, tip) if rev(repo, b) else []
+        if not mb:
+            continue
+        n = int(git_lines(repo, "rev-list", "--count", mb[0] + ".." + tip)[0])
+        if best is None or n < best[2]:
+            best = (b, mb[0], n)
+    if best is None:
+        raise UserError(u"기준 브랜치(%s)와 공통 조상이 없습니다." % ", ".join(bases))
+    return best[0], best[1]
+
+
+# =============================================================================
+# 4. 건 검색 / 추출 방식 결정
+# =============================================================================
+
+MERGE_PATTERNS = [
+    re.compile(r"Merge pull request #(?P<pr>\d+) in \S+ from (?P<branch>\S+) to (?P<into>\S+)", re.I),  # Bitbucket Server
+    re.compile(r"Merged in (?P<branch>\S+) \(pull request #(?P<pr>\d+)\)", re.I),                       # Bitbucket Cloud
+    re.compile(r"Merge pull request #(?P<pr>\d+) from [^/\s]+/(?P<branch>\S+)", re.I),                  # GitHub 형식
+    re.compile(r"Merge (?:remote-tracking )?branch '(?P<branch>[^']+)'(?: of \S+)?(?: into (?P<into>\S+))?", re.I),
+]
+PR_RE = re.compile(r"^(?:#|pr\s*[-#]?\s*|mr\s*[-#!]?\s*|!)?(\d+)$", re.I)
+SHA_RE = re.compile(r"^[0-9a-f]{7,64}$", re.I)
+
+
+def parse_merge_message(text, remote="origin"):
+    """머지 커밋 메시지 -> {"branch", "pr"} (Bitbucket Server/Cloud, git 기본 형식)."""
+    for pat in MERGE_PATTERNS:
+        m = pat.search(text)
+        if m:
+            d = m.groupdict()
+            branch = re.sub(r"^(refs/heads/|refs/remotes/%s/|%s/)" % (re.escape(remote), re.escape(remote)),
+                            "", d.get("branch") or "")
+            return {"branch": branch or None, "pr": int(d["pr"]) if d.get("pr") else None}
+    pr = re.search(r"pull request #(\d+)", text, re.I)
+    return {"branch": None, "pr": int(pr.group(1)) if pr else None}
+
+
+def case_id_of(query, branch):
+    """정규화에 쓸 건 ID. 검색어가 ID 면 그것, 아니면 브랜치명 마지막 부분 (feature/xxxx -> xxxx)."""
+    q = (query or "").strip()
+    if q and not PR_RE.match(q) and not SHA_RE.match(q) and "/" not in q:
+        return q
+    if branch:
+        return branch.rstrip("/").split("/")[-1]
+    return None
+
+
+def search(repo, query, s=None):
+    """건 검색 -> {"candidates": [...], "notes": [...]}.
+    검색어 하나로 브랜치 이름 / 기준 브랜치의 머지 기록(메시지) / 커밋 sha / PR 번호를 모두 찾는다."""
+    s = s or load_settings()
+    q = (query or "").strip()
+    if not q:
+        raise UserError(u"검색어(건 ID, 브랜치명, 머지 커밋, PR 번호)를 입력하세요.")
+    notes = [n for n in [fetch(repo, s)] if n]
+    bases = base_refs(repo, s)
+    if not bases:
+        raise UserError(u"기준 브랜치(%s)를 찾을 수 없습니다. settings.json 의 base_branches 를 확인하세요."
+                        % ", ".join(s["base_branches"]))
+    remote = s["remote"]
+    prm = PR_RE.match(q)
+    pr = int(prm.group(1)) if prm else None
+    id_q = None if (prm and not q.isdigit()) else q      # '#12' 는 PR 만, '12' 는 ID/PR 둘 다
+    groups = {}
+
+    def group(key, **init):
+        g = groups.get(key)
+        if g is None:
+            g = groups[key] = {"key": key, "name": None, "ref": None, "tip": None, "merges": [],
+                               "pr": None, "date": "", "from_query": q}
+        for k, v in init.items():
+            if v is not None and not g.get(k):
+                g[k] = v
+        return g
+
+    # 1) 브랜치 이름 (원격 브랜치 우선)
+    if id_q:
+        lines = git_lines(repo, "for-each-ref", "--sort=-committerdate",
+                          "--format=%(refname)%09%(objectname)%09%(committerdate:format:%Y-%m-%d %H:%M)",
+                          "refs/remotes/" + remote, "refs/heads")
+        for line in sorted(lines, key=lambda l: 0 if l.startswith("refs/remotes/") else 1):
+            full, sha, date = line.split("\t")
+            if full.startswith("refs/remotes/"):
+                name, ref = full[len("refs/remotes/%s/" % remote):], full[len("refs/remotes/"):]
+            else:
+                name = ref = full[len("refs/heads/"):]
+            if name == "HEAD" or name in s["base_branches"] or id_q.lower() not in name.lower():
+                continue
+            g = group("branch:" + name, name=name)
+            if not g["ref"]:
+                g.update(ref=ref, tip=sha, date=date)
+
+    # 2) 기준 브랜치의 머지/커밋 기록 (브랜치가 삭제됐어도 남아 있다)
+    seen, greps = set(), []
+    if id_q:
+        greps.append(["-F", "-i", "--grep=" + id_q])
+    if pr:
+        greps.append(["-E", "-i", "--grep=pull request #%d([^0-9]|$)" % pr])
+    for base in bases:
+        for g_args in greps:
+            for e in log_entries(repo, base, "--first-parent", "-n", "100", *g_args):
+                if e["sha"] in seen:
+                    continue
+                seen.add(e["sha"])
+                info = parse_merge_message(e["subject"] + "\n" + e["body"], remote)
+                e.update(pr=info["pr"], into=base)
+                if info["branch"]:
+                    g = group("branch:" + info["branch"], name=info["branch"])
+                elif len(e["parents"]) > 1:
+                    g = group("merge:" + e["sha"])
+                else:
+                    g = group("commit:" + e["sha"])
+                g["merges"].append(e)
+                g["pr"] = g["pr"] or info["pr"]
+
+    # 3) 커밋 sha 직접 입력
+    if SHA_RE.match(q):
+        sha = rev(repo, q)
+        if sha and sha not in seen:
+            e = log_entries(repo, "-1", sha)[0]
+            info = parse_merge_message(e["subject"] + "\n" + e["body"], remote)
+            e.update(pr=info["pr"], into=None)
+            g = group(("merge:" if len(e["parents"]) > 1 else "commit:") + sha, pr=info["pr"])
+            g["merges"].append(e)
+            g["label_hint"] = info["branch"]
+
+    # 4) PR 번호: 로컬 머지 기록에 없으면 Bitbucket 에서 조회
+    if pr and not any(g["pr"] == pr for g in groups.values()):
+        try:
+            info = bitbucket_pr(repo, pr, s)
+        except UserError as e:
+            info = None
+            notes.append(str(e))
+        if info and _pr_group(repo, pr, info, group, s) is None:
+            notes.append(u"PR #%d 정보는 찾았지만 해당 커밋이 로컬 레포에 없습니다 (git fetch 필요)." % pr)
+
+    cands = [_finish_candidate(repo, g, bases) for g in groups.values()]
+    pat = s.get("branch_pattern", "*").replace("{id}", id_q or "").lower()
+    cands.sort(key=lambda c: c["date"], reverse=True)
+    cands.sort(key=lambda c: (0 if (pr and c["pr"] == pr) else 1,
+                              0 if c["name"] and fnmatch.fnmatchcase(c["name"].lower(), pat) else 1))
+    if not cands:
+        notes.append(u"'%s' 로 찾은 브랜치/머지 기록이 없습니다." % q)
+    return {"candidates": cands[:30], "notes": notes}
+
+
+def _pr_group(repo, pr, info, group, s):
+    remote = s["remote"]
+    if info.get("merge_commit"):
+        sha = rev(repo, info["merge_commit"])
+        if sha:
+            e = log_entries(repo, "-1", sha)[0]
+            e.update(pr=pr, into=info.get("to_branch"))
+            g = group("branch:" + info["from_branch"] if info.get("from_branch") else "merge:" + sha,
+                      name=info.get("from_branch"), pr=pr)
+            g["merges"].append(e)
+            return g
+    tip, ref = rev(repo, info.get("from_commit") or ""), None
+    if info.get("from_branch"):
+        for cand in (remote + "/" + info["from_branch"], info["from_branch"]):
+            if rev(repo, cand):
+                ref, tip = cand, rev(repo, cand)
+                break
+    if tip:
+        g = group("branch:" + (info.get("from_branch") or "pr%d" % pr), name=info.get("from_branch"), pr=pr)
+        g.update(ref=g["ref"] or ref or u"PR #%d" % pr, tip=g["tip"] or tip)
+        return g
+    return None
+
+
+def _topo(repo, commits):
+    """오래된 것부터 (같은 시각이어도 조상 관계 기준으로 정렬)."""
+    depth = lambda e: int(git_lines(repo, "rev-list", "--count", e["sha"])[0])
+    return sorted(commits, key=lambda e: (depth(e), e["date"]))
+
+
+def _finish_candidate(repo, g, bases):
+    """후보에 상태(머지 여부)와 표시 이름을 붙인다."""
+    true_merges = [m for m in g["merges"] if len(m["parents"]) > 1]
+    squash = [m for m in g["merges"] if len(m["parents"]) == 1]
+    status = u""
+    if g["tip"]:
+        if any(is_ancestor(repo, g["tip"], b) for b in bases):
+            status = u"머지됨 · 브랜치 남아있음"
+        elif true_merges:
+            status = u"머지 후 추가 커밋 있음 (미머지)"
+        elif squash:
+            status = u"squash 머지됨 · 브랜치 남아있음"
+        else:
+            status = u"머지 전 · 진행 중"
+    elif g["key"].startswith("commit:"):
+        status = u"단일 커밋 (squash 머지/직접 커밋)"
+    elif true_merges or squash:
+        status = u"머지됨 · 브랜치 삭제됨" if true_merges else u"squash 머지됨 · 브랜치 삭제됨"
+    if len(g["merges"]) > 1:
+        status += u" · 머지 %d회" % len(g["merges"])
+    dates = [m["date"] for m in g["merges"]] + ([g["date"]] if g["date"] else [])
+    m0 = g["merges"][0] if g["merges"] else None
+    label = g["name"] or (u"%s %s" % (m0["sha"][:10], m0["subject"][:60]) if m0 else (
+        u"PR #%d" % g["pr"] if g["pr"] else g["key"]))
+    if g.get("label_hint") and not g["name"]:
+        label = u"%s (%s)" % (label, g["label_hint"])
+    return {"key": g["key"], "label": label, "name": g["name"], "ref": g["ref"], "tip": g["tip"],
+            "merges": _topo(repo, g["merges"]), "pr": g["pr"], "status": status,
+            "date": max(dates) if dates else "", "query": g["from_query"],
+            "id": case_id_of(g["from_query"], g["name"] or g.get("label_hint"))}
+
+
+def plan_case(repo, cand, s=None):
+    """후보 -> 추출 계획. 브랜치 존재 여부를 보고 (a)/(b) 방식을 자동 선택한다.
+    반환: {"method", "detail", "segments": [[from, to, 설명]], "commits": [...], "warnings": [...]}"""
+    s = s or load_settings()
+    bases = base_refs(repo, s)
+    warnings, segments = [], []
+    true_merges = [m for m in cand["merges"] if len(m["parents"]) > 1]
+    squash = [m for m in cand["merges"] if len(m["parents"]) == 1]
+    shown = cand["ref"] or (cand["tip"] or "")[:10]
+
+    if cand["tip"]:
+        tip = cand["tip"]
+        base, mb = choose_base(repo, tip, bases)
+        mine = [m for m in true_merges if is_ancestor(repo, m["parents"][1], tip)]
+        if len(mine) < len(true_merges):
+            warnings.append(u"같은 이름의 다른 브랜치 머지 기록 %d건은 제외했습니다 (브랜치 재생성 추정)."
+                            % (len(true_merges) - len(mine)))
+        if mine:
+            segments = [[m["parents"][0], m["sha"], u"머지 %s (%s)" % (m["sha"][:10], m["date"])] for m in mine]
+            if not is_ancestor(repo, tip, base):
+                segments.append([mb, tip, u"미머지 커밋 %s..%s" % (mb[:10], shown)])
+            method = u"(a)+(b) 브랜치 + 머지 기록 누적"
+            detail = u"머지 %d회%s 를 하나로 누적" % (len(mine), u" + 미머지 커밋" if len(segments) > len(mine) else u"")
+            if len(segments) > 1:
+                warnings.append(u"머지 이후 같은 브랜치에 커밋이 다시 올라온 건입니다. 구간별 변경을 누적해 비교합니다.")
+        elif mb == tip:
+            method = u"분기점 확인 불가"
+            detail = u"브랜치가 %s 에 fast-forward 로 머지되어 분기점을 알 수 없습니다." % base
+            warnings.append(u"'커밋 단위 선택' 에서 이 건의 커밋을 직접 골라 주세요 (건 ID 가 있는 커밋을 미리 선택해 둠).")
+        else:
+            segments = [[mb, tip, u"%s 분기점 %s → %s" % (base, mb[:10], shown)]]
+            method = u"(a) 브랜치 누적 diff"
+            detail = u"git diff $(git merge-base %s %s)..%s" % (base, shown, shown)
+            if squash:
+                detail += u"  (squash 머지 기록 있음 - 브랜치 전체 기준)"
+    elif cand["merges"]:
+        et = None
+        for m in cand["merges"]:
+            if m["parents"]:
+                parent = m["parents"][0]
+            else:
+                et = et or empty_tree(repo)
+                parent = et
+            segments.append([parent, m["sha"], u"%s %s^1..%s (%s)" % (
+                u"머지" if len(m["parents"]) > 1 else u"커밋", m["sha"][:10], m["sha"][:10], m["date"])])
+        method = u"(b) 머지 커밋 diff" if true_merges else u"(b) squash/단일 커밋 diff"
+        detail = u"git diff M^1..M" + (u"  × %d회 누적" % len(segments) if len(segments) > 1 else u"")
+        if len(segments) > 1:
+            warnings.append(u"같은 건이 %d번 머지되었습니다. 머지별 변경을 누적해 비교합니다." % len(segments))
+    else:
+        raise UserError(u"이 후보에서 diff 를 만들 수 없습니다.")
+    if cand.get("pr"):
+        method += u" · PR #%d" % cand["pr"]
+
+    # 포함 커밋 (고급 모드 선택 + 다른 건 커밋 경고용)
+    commits, seen = [], set()
+    ranges = [[a, b] for a, b, _ in segments] or [[None, cand["tip"]]]
+    et = empty_tree(repo)
+    for a, b in ranges:
+        if a is None:                                        # fast-forward: 최근 커밋 중에서 고른다
+            args = ["--first-parent", "-n", "100", b]
+        elif a == et:
+            args = ["-n", "300", b]
+        else:
+            args = ["-n", "300", a + ".." + b]
+        for e in reversed(log_entries(repo, "--no-merges", "--topo-order", *args)):   # 오래된 것부터
+            if e["sha"] not in seen:
+                seen.add(e["sha"])
+                commits.append(e)
+    cid = (cand.get("id") or "").lower()
+    for e in commits:
+        e["has_id"] = bool(cid) and cid in (e["subject"] + "\n" + e["body"]).lower()
+        e["preselect"] = e["has_id"] if not segments else True
+    if cid and segments:
+        others = [e for e in commits if not e["has_id"]]
+        if others:
+            warnings.append(u"커밋 메시지에 건 ID('%s')가 없는 커밋 %d개가 포함되어 있습니다 (다른 개발 건이 섞였을 수 있음)."
+                            % (cand["id"], len(others)))
+    authors = sorted(set(e["author"] for e in commits))
+    if segments and len(authors) > 1:
+        warnings.append(u"작성자 %d명의 커밋이 포함됨: %s" % (len(authors), ", ".join(authors[:5])))
+    return {"method": method, "detail": detail, "segments": segments, "commits": commits,
+            "warnings": warnings}
+
+
+# --- Bitbucket (PR 번호 -> 머지 커밋/소스 브랜치) ------------------------------------------------
+
+def remote_info(repo, s):
+    """remote URL -> (host, project/workspace, repo slug, api base)."""
+    try:
+        url = git_lines(repo, "config", "--get", "remote.%s.url" % s["remote"])[0]
+    except (UserError, IndexError):
+        raise UserError(u"remote '%s' 주소를 찾을 수 없습니다." % s["remote"])
+    m = re.match(r"^[\w.-]+@([\w.-]+):(?!\d+/)(.+)$", url)          # git@host:proj/repo.git
+    if m:
+        host, path, api = m.group(1), m.group(2), None
+    else:
+        u = urllib.parse.urlparse(url)
+        host, path, api = u.hostname or "", u.path, None
+        if u.scheme in ("http", "https"):
+            prefix = path.split("/scm/")[0] if "/scm/" in path else ""
+            api = "%s://%s%s" % (u.scheme, u.netloc.split("@")[-1], prefix)
+    parts = [p for p in re.sub(r"\.git$", "", path).split("/") if p and p != "scm"]
+    if len(parts) < 2:
+        raise UserError(u"remote 주소에서 프로젝트/레포 이름을 알 수 없습니다: %s" % url)
+    return host, parts[-2], parts[-1], api
+
+
+def _http_json(url, token, timeout=15):
+    req = urllib.request.Request(url, headers={"Accept": "application/json", "Authorization": "Bearer " + token})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise UserError(u"Bitbucket API 응답 %d (%s)" % (e.code, url))
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise UserError(u"Bitbucket API 호출 실패: %s" % e)
+
+
+def bitbucket_pr(repo, number, s):
+    """PR 번호 -> {"state", "title", "from_branch", "from_commit", "to_branch", "merge_commit"}.
+    1) Bitbucket REST API GET (토큰 환경 변수가 있을 때)  2) Bitbucket Server 의 PR ref (git 만으로 가능)"""
+    host, project, slug, api = remote_info(repo, s)
+    token = os.environ.get(s.get("bitbucket_token_env") or "", "")
+    if token:
+        if host == "bitbucket.org":
+            d = _http_json("https://api.bitbucket.org/2.0/repositories/%s/%s/pullrequests/%d"
+                           % (project, slug, number), token)
+            g = lambda *ks: _dig(d, *ks)
+            return {"state": g("state"), "title": g("title"), "from_branch": g("source", "branch", "name"),
+                    "from_commit": g("source", "commit", "hash"), "to_branch": g("destination", "branch", "name"),
+                    "merge_commit": g("merge_commit", "hash")}
+        base = (s.get("bitbucket_url") or api or "https://" + host).rstrip("/")
+        d = _http_json("%s/rest/api/1.0/projects/%s/repos/%s/pull-requests/%d" % (base, project, slug, number), token)
+        g = lambda *ks: _dig(d, *ks)
+        return {"state": g("state"), "title": g("title"), "from_branch": g("fromRef", "displayId"),
+                "from_commit": g("fromRef", "latestCommit"), "to_branch": g("toRef", "displayId"),
+                "merge_commit": g("properties", "mergeCommit", "id")}
+    ref = "refs/pull-requests/%d/from" % number
+    try:
+        lines = git_lines(repo, "ls-remote", s["remote"], ref, timeout=s.get("fetch_timeout_sec", 60))
+    except UserError:
+        lines = []
+    if not lines:
+        raise UserError(u"PR #%d 을 로컬 머지 기록에서 찾지 못했습니다 (Bitbucket API 를 쓰려면 환경 변수 %s 에 토큰 설정)."
+                        % (number, s.get("bitbucket_token_env")))
+    git(repo, "fetch", s["remote"], ref, "--quiet", timeout=s.get("fetch_timeout_sec", 60))
+    return {"state": None, "title": None, "from_branch": None, "from_commit": lines[0].split()[0],
+            "to_branch": None, "merge_commit": None}
+
+
+def _dig(d, *keys):
+    for k in keys:
+        d = d.get(k) if isinstance(d, dict) else None
+    return d
+
+
+# =============================================================================
+# 5. diff 추출
+# =============================================================================
 
 HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@ ?(.*)$")
 
@@ -251,8 +711,7 @@ def _parse_file(chunk):
         line = line.rstrip("\r")
         h = HUNK_RE.match(line)
         if h:
-            cur = {"old_start": int(h.group(1)), "new_start": int(h.group(3)),
-                   "header": line, "lines": []}
+            cur = {"old_start": int(h.group(1)), "new_start": int(h.group(3)), "header": line, "lines": []}
             hunks.append(cur)
         elif cur is not None:
             if line[:1] in (" ", "+", "-", "\\"):
@@ -269,391 +728,756 @@ def _parse_file(chunk):
             old_path = line[6:]
         elif line.startswith("+++ b/"):
             new_path = line[6:]
-        elif line.startswith("Binary files"):
+        elif line.startswith("Binary files") or line.startswith("GIT binary patch"):
             binary = True
     if status == "deleted":
         new_path = old_path
-    adds = sum(1 for h in hunks for l in h["lines"] if l[:1] == "+")
-    dels = sum(1 for h in hunks for l in h["lines"] if l[:1] == "-")
     return {"path": new_path, "old_path": old_path if old_path != new_path else None,
-            "status": status, "binary": binary, "additions": adds, "deletions": dels, "hunks": hunks}
+            "status": status, "binary": binary, "hunks": hunks,
+            "additions": sum(1 for h in hunks for l in h["lines"] if l[:1] == "+"),
+            "deletions": sum(1 for h in hunks for l in h["lines"] if l[:1] == "-")}
 
 
-def collect_diff(repo, base, head):
-    """기준 브랜치에서 갈라진 지점 ~ 작업 브랜치 의 파일별 변경."""
-    for name, value in ((u"기준 브랜치", base), (u"작업 브랜치", head)):
-        if not value or value.startswith("-") or not git_ok(repo, "rev-parse", "--verify", "--quiet",
-                                                            value + "^{commit}"):
-            raise UserError(u"%s '%s' 를 %s 에서 찾을 수 없습니다." % (name, value or "", repo))
-    if not git_lines(repo, "merge-base", base, head):
-        raise UserError(u"'%s' 와 '%s' 의 공통 조상이 없습니다." % (base, head))
-    raw = git(repo, "diff", "-M", "-U%d" % DIFF_CONTEXT, "--no-ext-diff", "--no-textconv",
-              "--src-prefix=a/", "--dst-prefix=b/", base + "..." + head)
-    files = [_parse_file(c) for c in re.split(br"(?m)^(?=diff --git )", raw) if c.strip()]
-    commits = git_lines(repo, "log", "--format=%h %s (%an)", base + ".." + head)
-    return {"repo": repo, "base": base, "head": head, "commits": commits, "files": files}
+def parse_patch(raw):
+    return [_parse_file(c) for c in re.split(br"(?m)^(?=diff --git )", raw) if c.strip()]
 
 
-def patch_text(f):
-    """파일 dict -> unified diff 텍스트 (프롬프트용)."""
-    if not f:
-        return u""
-    out = [u"--- a/%s" % (f["old_path"] or f["path"]), u"+++ b/%s" % f["path"]]
-    if f["binary"]:
-        out.append(u"(binary file)")
-    for h in f["hunks"]:
-        out.append(h["header"])
-        out += h["lines"]
-    return u"\n".join(out)
+def _diff(repo, a, b, s):
+    return git(repo, "diff", "-M", "-U%d" % s.get("diff_context", 3), "--no-ext-diff", "--no-textconv",
+               "--src-prefix=a/", "--dst-prefix=b/", a, b)
+
+
+def _net_diff(repo, segments, s):
+    """여러 구간의 변경을 임시 인덱스에 차례로 적용해 하나의 누적 diff 로 만든다 (작업 폴더/브랜치는 건드리지 않음).
+    구간 사이의 기준 브랜치 변경은 섞이지 않고, 앞 구간에서 바꾼 줄을 뒤 구간에서 또 바꾼 경우 최종 결과만 남는다."""
+    tmp = tempfile.mkdtemp(prefix="crossreview-")
+    env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+    try:
+        start = segments[0][0]
+        git(repo, "read-tree", start, env=env)
+        for a, b, _ in segments:
+            patch = git(repo, "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+                        "--src-prefix=a/", "--dst-prefix=b/", a, b)
+            if not patch.strip():
+                continue
+            try:
+                git(repo, "apply", "--cached", "--whitespace=nowarn", "-", input=patch, env=env)
+            except UserError:
+                git(repo, "apply", "--cached", "--3way", "--whitespace=nowarn", "-", input=patch, env=env)
+        tree = git_lines(repo, "write-tree", env=env)[0]
+        return _diff(repo, start, tree, s)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def extract(repo, plan, selected=None, s=None):
+    """계획(+고급 모드에서 고른 커밋) -> {"files", "patch", "method", "segments", "warnings"}"""
+    s = s or load_settings()
+    warnings = []
+    segments, method = plan["segments"], plan["method"]
+    if selected is not None:
+        all_shas = [c["sha"] for c in plan["commits"]]
+        chosen = [c for c in plan["commits"] if c["sha"] in set(selected)]
+        if not chosen:
+            raise UserError(u"선택한 커밋이 없습니다.")
+        if [c["sha"] for c in chosen] != all_shas or not segments:
+            et, segments = None, []
+            for c in chosen:
+                if c["parents"]:
+                    parent = c["parents"][0]
+                else:
+                    et = et or empty_tree(repo)
+                    parent = et
+                segments.append([parent, c["sha"], u"커밋 %s" % c["sha"][:10]])
+            method = u"고급: 선택한 커밋 %d/%d개 누적" % (len(chosen), len(all_shas))
+            warnings.append(u"커밋 단위 선택 결과입니다. 브랜치 전체 diff(기본 모드)와 결과가 다를 수 있습니다.")
+    if not segments:
+        raise UserError(u"추출할 구간이 없습니다. '커밋 단위 선택' 에서 커밋을 골라 주세요.")
+    if len(segments) == 1:
+        raw = _diff(repo, segments[0][0], segments[0][1], s)
+        files = parse_patch(raw)
+    else:
+        try:
+            raw = _net_diff(repo, segments, s)
+            files = parse_patch(raw)
+        except UserError as e:
+            # 누적 적용이 충돌하면 구간별 diff 를 그대로 합친다 (같은 파일의 hunk 가 구간별로 나열됨)
+            warnings.append(u"구간 누적 계산 실패(%s) - 구간별 diff 를 합쳐서 비교합니다." % str(e)[:120])
+            raws, by_path, files = [], {}, []
+            for a, b, _ in segments:
+                r = _diff(repo, a, b, s)
+                raws.append(r)
+                for f in parse_patch(r):
+                    if f["path"] in by_path:
+                        by_path[f["path"]]["hunks"] += f["hunks"]
+                    else:
+                        by_path[f["path"]] = f
+                        files.append(f)
+            raw = b"\n".join(raws)
+    return {"files": files, "patch": _decode(raw), "method": method,
+            "segments": segments, "warnings": warnings}
 
 
 # =============================================================================
-# 4. 원본-대상 비교
+# 6. 규칙 기반 비교
+#    1차 파일 매칭(경로 정규화) -> 2차 hunk 매칭(위치 무관 유사도) -> 3차 내용 유사도
 # =============================================================================
 
-def _changed_lines(f):
-    """추가/삭제 라인만, 공백 정규화. 라인 번호와 컨텍스트는 무시한다."""
-    return [l[0] + " ".join(l[1:].split()) for h in f["hunks"] for l in h["lines"]
-            if l[:1] in "+-" and l[1:].strip()]
+def id_regex(case_id):
+    """건 ID 정규식. '-', '_', 공백 차이와 대소문자를 무시한다 (ABC-101 = abc_101)."""
+    parts = [re.escape(p) for p in re.split(r"[-_\s]+", (case_id or "").strip()) if p]
+    if not parts or len("".join(parts)) < 2:
+        return None
+    return re.compile(r"(?<![A-Za-z0-9])" + r"[-_\s]?".join(parts) + r"(?![A-Za-z0-9])", re.I)
 
 
-def pair_files(src_files, dst_files):
-    """원본 파일과 대상 파일을 짝짓는다: 같은 경로 > 파일명이 양쪽에서 하나뿐이면 파일명."""
-    dst_by_path = dict((f["path"], f) for f in dst_files)
-    used, pairs = set(), []
+class Normalizer(object):
+    def __init__(self, s, side, case_id):
+        def rules(key):
+            out = []
+            for r in s.get(key) or []:
+                if r.get("side", "both") in ("both", side) and r.get("from"):
+                    try:
+                        out.append((re.compile(r["from"]), r.get("to", "")))
+                    except re.error as e:
+                        raise UserError(u"settings.json %s 정규식 오류 '%s': %s" % (key, r["from"], e))
+            return out
+        self.path_rules, self.content_rules = rules("path_rules"), rules("content_rules")
+        self.id_re = id_regex(case_id) if s.get("ignore_id") else None
+        self.ws = s.get("ignore_whitespace", True)
 
-    def make(s, d):
-        same = s is not None and d is not None and _changed_lines(s) == _changed_lines(d)
-        sim = 1.0 if same else (round(difflib.SequenceMatcher(None, _changed_lines(s), _changed_lines(d),
-                                                              autojunk=False).ratio(), 3)
-                                if s is not None and d is not None else 0.0)
-        kind = "same" if same else ("diff" if s is not None and d is not None
-                                    else ("source_only" if d is None else "target_only"))
-        return {"kind": kind, "similarity": sim,
-                "source_path": s["path"] if s else None, "target_path": d["path"] if d else None}
+    def path(self, p):
+        if self.id_re:
+            p = self.id_re.sub("<ID>", p)
+        for rx, to in self.path_rules:
+            p = rx.sub(to, p)
+        return p
 
-    unmatched = []
-    for s in src_files:
-        d = dst_by_path.get(s["path"])
-        if d is not None:
-            used.add(d["path"])
-            pairs.append(make(s, d))
-        else:
-            unmatched.append(s)
-    base = os.path.basename
-    for s in unmatched:
-        cands = [d for d in dst_files if d["path"] not in used and base(d["path"]) == base(s["path"])]
-        same_name_src = [x for x in unmatched if base(x["path"]) == base(s["path"])]
-        if len(cands) == 1 and len(same_name_src) == 1:
-            used.add(cands[0]["path"])
-            pairs.append(make(s, cands[0]))
-        else:
-            pairs.append(make(s, None))
-    pairs += [make(None, d) for d in dst_files if d["path"] not in used]
-    order = {"diff": 0, "source_only": 1, "target_only": 2, "same": 3}
-    pairs.sort(key=lambda p: (order[p["kind"]], p["similarity"]))
+    def line(self, text):
+        if self.id_re:
+            text = self.id_re.sub("<ID>", text)
+        for rx, to in self.content_rules:
+            text = rx.sub(to, text)
+        return " ".join(text.split()) if self.ws else text.rstrip()
+
+
+def excluded(path, patterns):
+    """제외 패턴에 걸리면 그 패턴. 'test/*' 는 경로 중간의 test/ 아래도 해당."""
+    parts = path.lower().split("/")
+    for pat in patterns:
+        pat = pat.strip().lower()
+        if pat and any(fnmatch.fnmatchcase("/".join(parts[i:]), pat) for i in range(len(parts))):
+            return pat
+    return None
+
+
+def hunk_sig(h, norm):
+    return u"\n".join(l[0] + norm.line(l[1:]) for l in h["lines"] if l[:1] in "+-" and l[1:].strip())
+
+
+def similarity(a, b, floor=0.0):
+    if a == b:
+        return 1.0
+    if not a or not b:
+        return 0.0
+    if len(a) + len(b) > 40000:                        # 아주 큰 블록은 줄 단위로
+        sm = difflib.SequenceMatcher(None, a.split("\n"), b.split("\n"), autojunk=False)
+    else:
+        sm = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    if sm.real_quick_ratio() < floor or sm.quick_ratio() < floor:
+        return 0.0
+    return round(sm.ratio(), 3)
+
+
+def _greedy(scores, threshold):
+    """[(score, i, j)] -> 점수 높은 순으로 1:1 매칭."""
+    used_i, used_j, out = set(), set(), []
+    for sc, i, j in sorted(scores, key=lambda x: -x[0]):
+        if sc >= threshold and i not in used_i and j not in used_j:
+            used_i.add(i)
+            used_j.add(j)
+            out.append((sc, i, j))
+    return out
+
+
+def match_files(fa, fb, na, nb, s):
+    """1차 파일 매칭 -> [(src_index|None, dst_index|None, 근거)]"""
+    pairs, ua, ub = [], set(range(len(fa))), set(range(len(fb)))
+
+    def take(i, j, basis):
+        ua.discard(i)
+        ub.discard(j)
+        pairs.append((i, j, basis))
+
+    by_path = dict((f["path"], j) for j, f in enumerate(fb))
+    for i, f in enumerate(fa):
+        if f["path"] in by_path and by_path[f["path"]] in ub:
+            take(i, by_path[f["path"]], u"경로 동일")
+    by_norm = {}
+    for j in sorted(ub):
+        by_norm.setdefault(nb.path(fb[j]["path"]), []).append(j)
+    for i in sorted(ua):
+        js = [j for j in by_norm.get(na.path(fa[i]["path"]), []) if j in ub]
+        if js:
+            take(i, js[0], u"정규화 경로 일치 (%s)" % na.path(fa[i]["path"]))
+    base = lambda p: p.rsplit("/", 1)[-1]
+    for i in sorted(ua):
+        name = base(na.path(fa[i]["path"]))
+        js = [j for j in ub if base(nb.path(fb[j]["path"])) == name]
+        same_src = [x for x in ua if base(na.path(fa[x]["path"])) == name]
+        if len(js) == 1 and len(same_src) == 1:
+            take(i, js[0], u"파일명 일치 (디렉토리 다름)")
+    if ua and ub:
+        sig = lambda f, n: u"\n".join(hunk_sig(h, n) for h in f["hunks"])
+        sa = dict((i, sig(fa[i], na)) for i in ua)
+        sb = dict((j, sig(fb[j], nb)) for j in ub)
+        th = s.get("file_match_threshold", 0.6)
+        scores = [(similarity(sa[i], sb[j], th), i, j) for i in ua for j in ub]
+        for sc, i, j in _greedy(scores, th):
+            take(i, j, u"변경 내용 유사 (%.2f)" % sc)
+    pairs += [(i, None, u"원본에만 있음 (횡전개에서 대응 파일 못 찾음)") for i in sorted(ua)]
+    pairs += [(None, j, u"횡전개에만 있음") for j in sorted(ub)]
     return pairs
 
 
-def compare(source, target):
-    src = collect_diff(source["repo"], source["base"], source["head"])
-    dst = collect_diff(target["repo"], target["base"], target["head"])
-    pairs = pair_files(src["files"], dst["files"])
-    summary = dict((k, sum(1 for p in pairs if p["kind"] == k))
-                   for k in ("same", "diff", "source_only", "target_only"))
-    return {"source": src, "target": dst, "pairs": pairs, "summary": summary, "llm": {}}
+def match_hunks(sf, tf, na, nb, s):
+    """2차/3차: 같은 파일 안에서 위치(라인 번호) 무관 유사도로 hunk 를 짝짓는다 -> (항목 목록, 무시한 hunk 수)"""
+    sh = sf["hunks"] if sf else []
+    th = tf["hunks"] if tf else []
+    ss = [hunk_sig(h, na) for h in sh]
+    ts = [hunk_sig(h, nb) for h in th]
+    skip_s = set(i for i, x in enumerate(ss) if not x)       # 공백만 바뀐 hunk
+    skip_t = set(j for j, x in enumerate(ts) if not x)
+    thr, same = s.get("hunk_match_threshold", 0.5), s.get("identical_threshold", 0.97)
+    scores = [(similarity(ss[i], ts[j], thr), i, j)
+              for i in range(len(sh)) if i not in skip_s for j in range(len(th)) if j not in skip_t]
+    matched = dict((i, (sc, j)) for sc, i, j in _greedy(scores, thr))
+    used_t = set(j for sc, j in matched.values())
+    items = []
+    for i in range(len(sh)):
+        if i in skip_s:
+            continue
+        if i in matched:
+            sc, j = matched[i]
+            items.append({"type": "pair", "s": i, "t": j, "score": sc, "rule": u"동일" if sc >= same else u"유사"})
+        else:
+            items.append({"type": "source", "s": i, "t": None, "score": 0.0, "rule": u"누락"})
+    for j in range(len(th)):
+        if j not in used_t and j not in skip_t:
+            items.append({"type": "target", "s": None, "t": j, "score": 0.0, "rule": u"추가"})
+    for k, it in enumerate(items):
+        it["id"] = {"pair": "P", "source": "S", "target": "T"}[it["type"]] + str(k + 1)
+        it.update(ai=None, reason=u"", note=u"")
+    return items, len(skip_s) + len(skip_t)
 
 
-# =============================================================================
-# 5. 결과 저장
-#    <output_dir>/<실행ID>/result.json   화면이 다시 열 때 쓰는 전체 데이터
-#                         source.diff    원본 전체 diff
-#                         target.diff    대상 전체 diff
-#                         llm/NN_파일.md  LLM 결과 (프롬프트 포함)
-# =============================================================================
-
-_lock = threading.Lock()
-RUN_ID_RE = re.compile(r"^[\w\-]+$")
+RULE_TEXT = {u"동일": u"규칙상 동일한 변경", u"유사": u"비슷한 변경이 있으나 내용이 다름 - 확인 필요",
+             u"누락": u"횡전개에서 대응되는 변경을 찾지 못함", u"추가": u"원본에 없는 변경"}
+RULE_TO_FINAL = {u"동일": u"정상", u"유사": u"확인 필요", u"누락": u"누락", u"추가": u"추가"}
+SEVERITY = [u"누락", u"변경", u"확인 필요", u"추가", u"정상"]
 
 
-def load_settings():
-    s = dict(DEFAULT_SETTINGS)
-    try:
-        with io.open(SETTINGS_FILE, encoding="utf-8") as fp:
-            s.update(json.load(fp))
-    except (OSError, ValueError):
-        pass
-    return s
+def _worst(verdicts):
+    vs = [v for v in verdicts if v]
+    return min(vs, key=lambda v: SEVERITY.index(v) if v in SEVERITY else 2) if vs else u"정상"
 
 
-def save_settings(new):
+def finalize(result):
+    """항목/파일/전체 최종 판정 (AI 판정 우선, 없으면 규칙 결과로 대체)."""
+    totals = dict((k, 0) for k in SEVERITY)
+    no_ai = 0
+    for p in result["pairs"]:
+        for it in p["items"]:
+            it["final"] = it["ai"] or RULE_TO_FINAL[it["rule"]]
+            totals[it["final"]] += 1
+        p["final"] = _worst(it["final"] for it in p["items"])
+        p["rule_verdict"] = _worst(RULE_TO_FINAL[it["rule"]] for it in p["items"])
+        if p["ai"]["status"] in ("failed", "partial"):
+            no_ai += 1
+    worst = _worst(p["final"] for p in result["pairs"])
+    overall = {u"누락": u"누락 있음", u"변경": u"확인 필요 (로직 변경)", u"확인 필요": u"확인 필요",
+               u"추가": u"적용 완료 (횡전개에만 있는 변경 있음)", u"정상": u"적용 완료"}[worst]
+    if not result["pairs"]:
+        overall = u"비교할 변경 없음"
+    result["summary"] = {"overall": overall, "worst": worst, "items": totals, "no_ai_files": no_ai,
+                         "files": len(result["pairs"])}
+    return result
+
+
+def pair_name(p):
+    f = p["target"] or p["source"]
+    return f["path"] if f else u"?"
+
+
+def _cross_file(pairs, na, nb, s):
+    """다른 파일로 옮겨서 적용된 변경 찾기: 남은 원본 hunk 와 남은 횡전개 hunk 를 파일 무관하게 비교."""
+    thr = s.get("cross_file_threshold", 0.75)
+    S = [(pi, it) for pi, p in enumerate(pairs) for it in p["items"] if it["type"] == "source"]
+    T = [(pi, it) for pi, p in enumerate(pairs) for it in p["items"] if it["type"] == "target"]
+    if not S or not T or len(S) * len(T) > 40000:
+        return
+    sig_s = [hunk_sig(pairs[pi]["source"]["hunks"][it["s"]], na) for pi, it in S]
+    sig_t = [hunk_sig(pairs[pi]["target"]["hunks"][it["t"]], nb) for pi, it in T]
+    scores = [(similarity(sig_s[a], sig_t[b], thr), a, b) for a in range(len(S)) for b in range(len(T))
+              if S[a][0] != T[b][0]]
+    for sc, a, b in _greedy(scores, thr):
+        (ps, its), (pt, itt) = S[a], T[b]
+        its["note"] = u"다른 파일 %s 의 %s 와 유사 (%.2f) - 위치 이동 가능성" % (pair_name(pairs[pt]), itt["id"], sc)
+        itt["note"] = u"원본 %s 의 %s 와 유사 (%.2f) - 위치 이동 가능성" % (pair_name(pairs[ps]), its["id"], sc)
+
+
+def compare(src, dst, opts=None, progress=None, cancel=None):
+    """src/dst = {"repo", "candidate", "plan", "selected": [sha] | None}
+    opts = 화면의 상세 설정 {"ignore_id", "exclude", "use_ai", "extra"} (settings.json 값을 덮어씀)
+    progress(msg, frac) 로 진행 상황 전달, cancel(threading.Event) 이 set 되면 AI 검증 중단."""
     s = load_settings()
-    roots = [r.strip() for r in new.get("repo_roots", []) if r.strip()]
-    if roots:
-        s["repo_roots"] = roots
-    if new.get("output_dir", "").strip():
-        s["output_dir"] = new["output_dir"].strip()
-    _write(SETTINGS_FILE, json.dumps(s, ensure_ascii=False, indent=2))
-    return s
+    s.update(dict((k, v) for k, v in (opts or {}).items() if v is not None))
+    say = progress or (lambda msg, frac=None: None)
+
+    say(u"원본 diff 추출 중...")
+    A = extract(src["repo"], src["plan"], src.get("selected"), s)
+    say(u"횡전개 diff 추출 중...")
+    B = extract(dst["repo"], dst["plan"], dst.get("selected"), s)
+    na = Normalizer(s, "source", src["candidate"].get("id"))
+    nb = Normalizer(s, "target", dst["candidate"].get("id"))
+
+    excl = []
+
+    def keep(files, side):
+        out = []
+        for f in files:
+            pat = excluded(f["path"], s.get("exclude") or [])
+            if pat:
+                excl.append({"side": side, "path": f["path"], "pattern": pat})
+            else:
+                out.append(f)
+        return out
+    fa, fb = keep(A["files"], "source"), keep(B["files"], "target")
+
+    say(u"파일 / hunk 매칭 중...")
+    pairs, ws_skipped = [], 0
+    for i, j, basis in match_files(fa, fb, na, nb, s):
+        sf, tf = (fa[i] if i is not None else None), (fb[j] if j is not None else None)
+        items, skipped = match_hunks(sf, tf, na, nb, s)
+        ws_skipped += skipped
+        if not items and ((sf and sf["binary"]) or (tf and tf["binary"])):
+            items = [{"id": "B1", "type": "pair" if sf and tf else ("source" if sf else "target"),
+                      "s": None, "t": None, "score": 0.0, "rule": u"유사" if sf and tf else (u"누락" if sf else u"추가"),
+                      "ai": None, "reason": u"바이너리 파일 - 내용 비교 불가", "note": u""}]
+        pairs.append({"source": sf, "target": tf, "basis": basis, "items": items,
+                      "ai": {"status": "pending" if items else "skipped", "summary": u"", "error": u"", "calls": 0}})
+    _cross_file(pairs, na, nb, s)
+    pairs.sort(key=lambda p: SEVERITY.index(_worst(RULE_TO_FINAL[it["rule"]] for it in p["items"])))
+
+    def side(c, x):
+        sel = set(c["selected"]) if c.get("selected") is not None else None
+        return {"repo": c["repo"], "label": c["candidate"]["label"], "status": c["candidate"]["status"],
+                "id": c["candidate"].get("id"), "pr": c["candidate"].get("pr"),
+                "method": x["method"], "segments": x["segments"],
+                "warnings": c["plan"]["warnings"] + x["warnings"],
+                "commits": [dict((k, e[k]) for k in ("sha", "author", "date", "subject", "has_id"))
+                            for e in c["plan"]["commits"] if sel is None or e["sha"] in sel],
+                "files": len(x["files"])}
+    result = {"version": 2, "at": datetime.datetime.now().replace(microsecond=0).isoformat(" "),
+              "source": side(src, A), "target": side(dst, B),
+              "options": dict((k, s.get(k)) for k in ("ignore_id", "exclude", "use_ai", "extra",
+                                                       "hunk_match_threshold", "identical_threshold")),
+              "excluded": excl, "whitespace_only_hunks": ws_skipped, "pairs": pairs}
+    finalize(result)
+    folder = new_run_folder(result, s)
+    _write(os.path.join(folder, "source.diff"), A["patch"])
+    _write(os.path.join(folder, "target.diff"), B["patch"])
+    save_result(result)
+
+    if s.get("use_ai"):
+        todo = [k for k, p in enumerate(pairs) if p["ai"]["status"] == "pending"]
+        for n, k in enumerate(todo):
+            if cancel is not None and cancel.is_set():
+                break
+            p = pairs[k]
+            if s.get("ai_skip_identical") and all(it["rule"] == u"동일" for it in p["items"]):
+                p["ai"].update(status="skipped", summary=u"규칙 비교 결과 모두 동일 - AI 검증 생략")
+                continue
+            say(u"AI 검증 중 (%d/%d) %s" % (n + 1, len(todo), pair_name(p)), float(n) / max(1, len(todo)))
+            review_pair_ai(result, k, s.get("extra", u""), s, cancel, save=False)
+            finalize(result)
+            save_result(result)
+    for p in pairs:
+        if p["ai"]["status"] == "pending":
+            p["ai"]["status"] = "off" if not s.get("use_ai") else "failed"
+            if s.get("use_ai"):
+                p["ai"]["error"] = u"사용자가 중지함"
+    finalize(result)
+    save_result(result)
+    say(u"완료", 1.0)
+    return result
+
+
+# =============================================================================
+# 7. AI 검증
+# =============================================================================
+
+class AIError(Exception):
+    pass
+
+
+def _hunk_block(f, idx, limit):
+    if f is None or idx is None:
+        return u"(내용 없음)"
+    h = f["hunks"][idx]
+    lines = [h["header"]] + h["lines"]
+    text = u"\n".join(lines)
+    if len(text) > limit:
+        keep, size = [], 0
+        for l in lines:
+            if size + len(l) + 1 > limit:
+                break
+            keep.append(l)
+            size += len(l) + 1
+        text = u"\n".join(keep) + u"\n... (프롬프트 크기 제한으로 %d줄 생략)" % (len(lines) - len(keep))
+    return text
+
+
+def build_prompts(result, k, extra, s):
+    """파일 하나의 hunk 들을 하나의 프롬프트로 묶는다. 크기 상한을 넘으면 항목 단위로 나눈다 -> [(프롬프트, [항목 id])]"""
+    p = result["pairs"][k]
+    sf, tf = p["source"], p["target"]
+    src, dst = result["source"], result["target"]
+    head = [u"## 파일",
+            u"- 원본: %s" % (u"%s [%s]" % (sf["path"], sf["status"]) if sf else u"(없음 - 원본에는 이 파일 변경이 없음)"),
+            u"- 횡전개: %s" % (u"%s [%s]" % (tf["path"], tf["status"]) if tf else u"(없음 - 횡전개에서 이 파일을 찾지 못함)"),
+            u"- 파일 매칭 근거: %s" % p["basis"]]
+    if result["options"].get("ignore_id") and src.get("id") and dst.get("id"):
+        head.append(u"- 건 ID: 원본 '%s' ↔ 횡전개 '%s' (이 문자열 차이는 환경 차이로 본다)" % (src["id"], dst["id"]))
+    head.append(u"- 원본 레포: %s (%s) / 횡전개 레포: %s (%s)" % (
+        os.path.basename(src["repo"]), src["label"], os.path.basename(dst["repo"]), dst["label"]))
+    head = u"\n".join(head) + u"\n\n## 항목\n"
+    tail = (u"\n## 추가 요청\n" + extra.strip() + u"\n") if extra and extra.strip() else u""
+    budget = max(4000, int(s.get("max_prompt_chars", 30000)) - len(SYSTEM_PROMPT) - len(head) - len(tail))
+    per = budget // 2 - 300
+
+    blocks = []
+    for it in p["items"]:
+        desc = {"pair": u"규칙 매칭: 유사도 %.2f (%s)" % (it["score"], it["rule"]),
+                "source": u"원본에만 있음 - 횡전개 같은 파일에서 대응 hunk 를 찾지 못함",
+                "target": u"횡전개에만 있음 - 원본에서 대응 hunk 를 찾지 못함"}[it["type"]]
+        for extra_info in (it["note"], it["reason"] if not it["ai"] else u""):
+            if extra_info:
+                desc += u" / " + extra_info
+        body = u"### %s (%s)\n" % (it["id"], desc)
+        if it["type"] in ("pair", "source"):
+            body += u"[원본 hunk]\n```diff\n%s\n```\n" % _hunk_block(sf, it["s"], per)
+        if it["type"] in ("pair", "target"):
+            body += u"[횡전개 hunk]\n```diff\n%s\n```\n" % _hunk_block(tf, it["t"], per)
+        blocks.append((it["id"], body))
+
+    chunks, cur, size = [], [], 0
+    for bid, body in blocks:
+        if cur and size + len(body) > budget:
+            chunks.append(cur)
+            cur, size = [], 0
+        cur.append((bid, body))
+        size += len(body)
+    if cur:
+        chunks.append(cur)
+    out = []
+    for n, chunk in enumerate(chunks):
+        part = u"" if len(chunks) == 1 else u"(전체 %d개 묶음 중 %d번째. 이 묶음의 항목만 판정)\n\n" % (len(chunks), n + 1)
+        out.append((part + head + u"\n".join(b for _, b in chunk) + tail, [bid for bid, _ in chunk]))
+    return out
+
+
+def ask_ai(system, user, meta, s, cancel=None, log_dir=None):
+    """call_llm + 타임아웃 + 재시도 + 호출 이력 로그. 끝내 실패하면 AIError."""
+    retries, timeout = int(s.get("ai_retries", 2)), float(s.get("ai_timeout_sec", 180))
+    last = u""
+    for attempt in range(1, retries + 2):
+        box = {}
+
+        def run():
+            try:
+                box["answer"] = call_llm(system, user)
+            except NotImplementedError as e:
+                box["error"], box["fatal"] = u"%s" % e, True
+            except Exception as e:                       # 사용자 구현의 어떤 예외든 실패로 처리
+                box["error"] = u"%s: %s" % (type(e).__name__, e)
+
+        t0 = time.time()
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(timeout)
+        answer = box.get("answer")
+        if th.is_alive():
+            box["error"], answer = u"시간 초과 (%d초)" % timeout, None
+        elif answer is not None and not isinstance(answer, str):
+            box["error"], answer = u"call_llm() 이 문자열이 아닌 값을 돌려줌", None
+        last = box.get("error", u"")
+        log_ai_call(log_dir, s, dict(meta, attempt=attempt, ok=answer is not None, error=last,
+                                     seconds=round(time.time() - t0, 2), prompt_chars=len(system) + len(user),
+                                     system=system, user=user, response=answer))
+        if answer is not None:
+            return answer
+        if box.get("fatal") or (cancel is not None and cancel.is_set()):
+            break
+        if attempt <= retries:
+            time.sleep(float(s.get("ai_retry_wait_sec", 5)) * attempt)
+    raise AIError(last)
+
+
+VERDICTS = [u"누락", u"변경", u"추가", u"정상"]
+
+
+def parse_ai(text):
+    """AI 응답 -> {"items": {id: (verdict, reason)}, "summary": str}. JSON 이 아니면 None."""
+    t = text.strip()
+    a, b = t.find("{"), t.rfind("}")
+    if a < 0 or b <= a:
+        return None
+    try:
+        d = json.loads(t[a:b + 1])
+    except ValueError:
+        return None
+    if not isinstance(d, dict):
+        return None
+    items = {}
+    for it in d.get("items") or []:
+        if not isinstance(it, dict) or not it.get("id"):
+            continue
+        v = next((x for x in VERDICTS if x in u"%s" % it.get("verdict", "")), None)
+        if v:
+            items[u"%s" % it["id"]] = (v, u"%s" % it.get("reason", ""))
+    return {"items": items, "summary": u"%s" % d.get("summary", "")}
+
+
+def review_pair_ai(result, k, extra=u"", s=None, cancel=None, save=True):
+    """파일 하나 AI 검증. 실패한 항목은 규칙 결과를 유지하고 'AI 검증 미수행' 으로 표시한다."""
+    s = s or load_settings()
+    p = result["pairs"][k]
+    for it in p["items"]:
+        it["ai"] = None
+        if it.get("ai_reason"):
+            it["reason"] = u""
+    summaries, errors, answers, calls = [], [], [], 0
+    prompts = build_prompts(result, k, extra, s)
+    for n, (user, ids) in enumerate(prompts):
+        if cancel is not None and cancel.is_set():
+            errors.append(u"사용자가 중지함")
+            break
+        meta = {"file": pair_name(p), "part": "%d/%d" % (n + 1, len(prompts)), "items": ids}
+        try:
+            answer = ask_ai(SYSTEM_PROMPT, user, meta, s, cancel, result.get("folder"))
+        except AIError as e:
+            errors.append(u"%s" % e)
+            continue
+        calls += 1
+        answers.append(answer)
+        parsed = parse_ai(answer)
+        if parsed is None:
+            errors.append(u"AI 응답이 JSON 형식이 아님 (원문을 의견에 표시)")
+            summaries.append(answer)
+            continue
+        for it in p["items"]:
+            if it["id"] in parsed["items"]:
+                it["ai"], it["reason"] = parsed["items"][it["id"]]
+                it["ai_reason"] = True
+        if parsed["summary"]:
+            summaries.append(parsed["summary"])
+    missing = [it["id"] for it in p["items"] if it["ai"] is None]
+    if not calls or (missing and len(missing) == len(p["items"])):
+        status = "failed"
+    elif missing:
+        status = "partial"
+        errors.append(u"AI 판정이 없는 항목: %s (규칙 결과로 대체)" % ", ".join(missing))
+    else:
+        status = "done"
+    p["ai"] = {"status": status, "summary": u"\n\n".join(summaries), "error": u"\n".join(errors),
+               "calls": calls, "extra": extra or u"", "prompts": [u for u, _ in prompts], "answers": answers,
+               "at": datetime.datetime.now().replace(microsecond=0).isoformat(" ")}
+    if save:
+        finalize(result)
+        save_result(result)
+    return p
+
+
+# =============================================================================
+# 8. 저장 / 보고서
+#    <output_dir>/<실행ID>/result.json    전체 결과 (화면의 '이전 결과' 로 다시 열 수 있음)
+#                         report.html    보고서 (브라우저로 열람/공유)
+#                         source.diff    원본 누적 diff
+#                         target.diff    횡전개 누적 diff
+#                         ai_calls.jsonl AI 호출 이력 (프롬프트/응답/오류/소요시간, 재시도 포함)
+#    <output_dir>/ai_history.log         전체 AI 호출 이력 요약 (한 줄에 한 번)
+# =============================================================================
+
+_lock = threading.RLock()
 
 
 def _write(path, text):
     folder = os.path.dirname(path)
     if folder and not os.path.isdir(folder):
         os.makedirs(folder)
-    with io.open(path, "w", encoding="utf-8", newline="\n") as fp:
+    tmp = path + ".tmp"
+    with io.open(tmp, "w", encoding="utf-8", newline="\n") as fp:
         fp.write(text)
+    os.replace(tmp, path)
 
 
-def run_dir(run_id):
-    if not RUN_ID_RE.match(run_id or ""):
-        raise UserError(u"잘못된 결과 ID 입니다.")
-    return os.path.join(load_settings()["output_dir"], run_id)
+def _safe(name, n=30):
+    return re.sub(r"[^\w\-]+", "_", name or "")[:n].strip("_") or "x"
+
+
+def new_run_folder(result, s):
+    name = "%s_%s_vs_%s" % (datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
+                            _safe(result["source"]["id"] or os.path.basename(result["source"]["repo"])),
+                            _safe(result["target"]["id"] or os.path.basename(result["target"]["repo"])))
+    folder = os.path.join(s["output_dir"], name)
+    n = 1
+    while os.path.exists(folder):
+        n += 1
+        folder = os.path.join(s["output_dir"], "%s_%d" % (name, n))
+    os.makedirs(folder)
+    result["folder"] = folder
+    return folder
 
 
 def save_result(result):
-    name = lambda side: re.sub(r"[^\w\-]+", "_", os.path.basename(result[side]["repo"]))[:30]
-    run_id = "%s_%s_vs_%s" % (datetime.datetime.now().strftime("%Y%m%d_%H%M%S"),
-                              name("source"), name("target"))
-    folder = run_dir(run_id)
-    result["run_id"], result["folder"] = run_id, folder
     with _lock:
-        for side, fname in (("source", "source.diff"), ("target", "target.diff")):
-            _write(os.path.join(folder, fname),
-                   u"\n".join(patch_text(f) for f in result[side]["files"]) + u"\n")
-        _write(os.path.join(folder, "result.json"), json.dumps(result, ensure_ascii=False))
-    return result
+        _write(os.path.join(result["folder"], "result.json"), json.dumps(result, ensure_ascii=False))
+        _write(os.path.join(result["folder"], "report.html"), render_report(result))
 
 
-def load_result(run_id):
-    path = os.path.join(run_dir(run_id), "result.json")
-    if not os.path.isfile(path):
-        raise UserError(u"저장된 결과를 찾을 수 없습니다: %s" % run_id)
-    with io.open(path, encoding="utf-8") as fp:
-        return json.load(fp)
+def load_result(folder):
+    path = os.path.join(folder, "result.json")
+    try:
+        with io.open(path, encoding="utf-8") as fp:
+            r = json.load(fp)
+    except (OSError, ValueError):
+        raise UserError(u"결과 파일을 읽을 수 없습니다: %s" % path)
+    if r.get("version") != 2:
+        raise UserError(u"이전 버전 결과 파일이라 열 수 없습니다: %s" % path)
+    r["folder"] = folder
+    return r
 
 
-def save_llm(run_id, index, record):
-    with _lock:
-        result = load_result(run_id)
-        pair = result["pairs"][index]
-        fname = "%02d_%s.md" % (index + 1, re.sub(r"[^\w.\-]+", "_",
-                                                  os.path.basename(pair["source_path"] or pair["target_path"])))
-        record["file"] = os.path.join(run_dir(run_id), "llm", fname)
-        _write(record["file"], u"# %s\n\n- 시각: %s\n\n## 결과\n\n%s\n\n## 보낸 프롬프트\n\n```\n%s\n```\n" % (
-            pair["source_path"] or pair["target_path"], record["at"], record["answer"], record["prompt"]))
-        result["llm"][str(index)] = record
-        _write(os.path.join(run_dir(run_id), "result.json"), json.dumps(result, ensure_ascii=False))
-    return record
-
-
-def list_runs(limit=50):
-    folder = load_settings()["output_dir"]
-    if not os.path.isdir(folder):
+def list_runs(limit=100):
+    out = load_settings()["output_dir"]
+    if not os.path.isdir(out):
         return []
-    names = [n for n in os.listdir(folder)
-             if RUN_ID_RE.match(n) and os.path.isfile(os.path.join(folder, n, "result.json"))]
-    return sorted(names, reverse=True)[:limit]
+    names = [n for n in os.listdir(out) if os.path.isfile(os.path.join(out, n, "result.json"))]
+    return [os.path.join(out, n) for n in sorted(names, reverse=True)[:limit]]
 
 
-# =============================================================================
-# 6. 웹 서버 - 화면(ui.html)이 호출하는 API
-#    모든 API 는 POST /api/<이름>, 요청/응답 모두 JSON. 오류는 {"error": "메시지"}
-# =============================================================================
-
-def api_init(req, local):
-    s = load_settings()
-    return {"repos": find_repos(s["repo_roots"]), "settings": s, "can_edit_settings": local,
-            "runs": list_runs(), "default_prompt": DEFAULT_PROMPT}
-
-
-def api_branches(req, local):
-    return list_branches(_allowed_repo(req.get("repo")))
-
-
-def api_compare(req, local):
-    for side in ("source", "target"):
-        req[side]["repo"] = _allowed_repo(req[side].get("repo"))
-    return save_result(compare(req["source"], req["target"]))
-
-
-def api_llm(req, local):
-    result = load_result(req.get("run_id"))
-    index = int(req.get("index", -1))
-    if not 0 <= index < len(result["pairs"]):
-        raise UserError(u"잘못된 파일 번호입니다.")
-    pair = result["pairs"][index]
-    find = lambda side, path: next((f for f in result[side]["files"] if f["path"] == path), None)
-    prompt = build_prompt(req.get("prompt"), pair, find("source", pair["source_path"]),
-                          find("target", pair["target_path"]), req.get("extra", u""))
-    answer = call_llm(prompt)
-    record = {"answer": answer, "prompt": prompt,
-              "at": datetime.datetime.now().replace(microsecond=0).isoformat(" ")}
-    return save_llm(result["run_id"], index, record)
-
-
-def api_result(req, local):
-    return load_result(req.get("run_id"))
-
-
-def api_settings(req, local):
-    if not local:
-        raise UserError(u"설정은 서버가 실행 중인 PC 에서만 바꿀 수 있습니다.")
-    return save_settings(req)
-
-
-API = {"init": api_init, "branches": api_branches, "compare": api_compare, "llm": api_llm,
-       "result": api_result, "settings": api_settings}
-
-
-def _allowed_repo(path):
-    """설정의 레포 폴더 아래에 있는 git 레포만 허용한다 (다른 PC 에서 아무 폴더나 읽지 못하게)."""
-    real = os.path.realpath(path or "")
-    for root in load_settings()["repo_roots"]:
-        root = os.path.realpath(root)
-        if real == root or real.startswith(root.rstrip(os.sep) + os.sep):
-            if not os.path.exists(os.path.join(real, ".git")):
-                raise UserError(u"git 레포가 아닙니다: %s" % path)
-            return real
-    raise UserError(u"설정된 레포 폴더 밖의 경로입니다: %s" % path)
-
-
-class Handler(BaseHTTPRequestHandler):
-    server_version = "crossreview"
-
-    def log_message(self, fmt, *args):
-        pass
-
-    def _send(self, code, body, ctype):
-        self.send_response(code)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def _host_ok(self):
-        # 다른 웹사이트가 이 서버를 몰래 호출하지 못하게, IP / localhost / 이 PC 이름으로 접속한 경우만 허용
-        host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
-        if host in ("localhost", socket.gethostname().lower()):
-            return True
+def log_ai_call(folder, s, rec):
+    rec = dict(rec, at=datetime.datetime.now().isoformat(" ", "seconds"))
+    with _lock:
         try:
-            ipaddress.ip_address(host)
-            return True
-        except ValueError:
-            return False
-
-    def do_GET(self):
-        if not self._host_ok():
-            return self._send(403, b"forbidden", "text/plain")
-        if self.path.split("?")[0] != "/":
-            return self._send(404, b"not found", "text/plain")
-        try:
-            self._send(200, read_ui(), "text/html; charset=utf-8")
-        except (OSError, KeyError):
-            self._send(500, u"ui.html 을 찾을 수 없습니다.".encode("utf-8"), "text/plain; charset=utf-8")
-
-    def do_POST(self):
-        # 화면(ui.html)만 붙이는 헤더. 다른 사이트의 폼 전송 등은 이 헤더를 붙일 수 없다.
-        if not self._host_ok() or self.headers.get("X-Crossreview") != "1":
-            return self._send(403, b"forbidden", "text/plain")
-        fn = API.get(self.path[len("/api/"):]) if self.path.startswith("/api/") else None
-        if fn is None:
-            return self._send(404, b"not found", "text/plain")
-        try:
-            length = int(self.headers.get("Content-Length") or 0)
-            req = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
-            local = self.client_address[0] in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
-            res = fn(req, local)
-        except UserError as e:
-            res = {"error": str(e)}
-        except Exception as e:                       # call_llm 오류 등도 화면에 보여준다
-            res = {"error": u"%s: %s" % (type(e).__name__, e)}
-        self._send(200, json.dumps(res, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
-
-
-# =============================================================================
-# 7. 실행 / 빌드
-# =============================================================================
-
-def lan_ips():
-    ips = []
-    try:
-        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        s.connect(("10.255.255.255", 1))          # 실제로 패킷을 보내지 않고 나가는 인터페이스만 확인
-        ips.append(s.getsockname()[0])
-        s.close()
-    except OSError:
-        pass
-    try:
-        ips += socket.gethostbyname_ex(socket.gethostname())[2]
-    except OSError:
-        pass
-    return [ip for i, ip in enumerate(ips) if ip not in ips[:i] and not ip.startswith("127.")]
-
-
-def serve():
-    server = None
-    for port in range(PORT, PORT + 20):
-        try:
-            server = ThreadingHTTPServer((HOST, port), Handler)
-            break
+            if folder:
+                with io.open(os.path.join(folder, "ai_calls.jsonl"), "a", encoding="utf-8") as fp:
+                    fp.write(json.dumps(rec, ensure_ascii=False) + u"\n")
+            out = s["output_dir"]
+            if not os.path.isdir(out):
+                os.makedirs(out)
+            with io.open(os.path.join(out, "ai_history.log"), "a", encoding="utf-8") as fp:
+                fp.write(u"%s\t%s\t%s\t%s\ttry=%s\t%ss\t%d자\t%s\n" % (
+                    rec["at"], os.path.basename(folder or ""), rec.get("file"), rec.get("part"),
+                    rec.get("attempt"), rec.get("seconds"), rec.get("prompt_chars", 0),
+                    u"OK" if rec.get("ok") else u"FAIL " + (rec.get("error") or u"")))
         except OSError:
-            continue
-    if server is None:
-        print(u"포트 %d~%d 를 모두 열 수 없습니다." % (PORT, PORT + 19))
-        return 1
-    port = server.server_address[1]
-    print(u"crossreview 실행 중   (종료: Ctrl+C 또는 이 창 닫기)")
-    print(u"  이 PC      : http://127.0.0.1:%d/" % port)
-    if HOST != "127.0.0.1":
-        for ip in lan_ips():
-            print(u"  다른 PC    : http://%s:%d/" % (ip, port))
-    if OPEN_BROWSER:
-        threading.Timer(0.5, webbrowser.open, ["http://127.0.0.1:%d/" % port]).start()
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        pass
-    server.server_close()
-    return 0
+            pass
 
 
-def read_ui():
-    """ui.html 내용. 스크립트 옆 / crossreview.pyz 내부 / exe 내부 순으로 찾는다."""
-    if PYZ:
-        with zipfile.ZipFile(PYZ) as z:
-            return z.read("ui.html")
-    with open(os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "ui.html"), "rb") as fp:
-        return fp.read()
+VERDICT_COLOR = {u"누락": "#d32f2f", u"변경": "#e65100", u"확인 필요": "#c79100", u"추가": "#1565c0",
+                 u"정상": "#2e7d32"}
+AI_STATUS = {"done": u"AI 검증", "partial": u"AI 일부 미수행", "failed": u"AI 검증 미수행",
+             "skipped": u"AI 생략(규칙상 동일)", "off": u"AI 끔", "pending": u"AI 대기"}
 
+
+def render_report(r):
+    e = lambda x: html.escape(u"%s" % (x if x is not None else u""))
+    sm = r["summary"]
+
+    def chip(v, text=None, big=False):
+        return u'<b class="v%s" style="background:%s">%s</b>' % (
+            " big" if big else "", VERDICT_COLOR.get(v, "#777"), e(text or v))
+    out = [u"""<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8"><title>횡전개 리뷰 보고서</title><style>
+body{font-family:'Malgun Gothic',sans-serif;margin:24px auto;max-width:1200px;color:#222;line-height:1.5;padding:0 16px}
+h1{font-size:22px}h2{font-size:16px;border-bottom:2px solid #ddd;padding-bottom:4px;margin-top:28px}
+table{border-collapse:collapse;width:100%}td,th{border:1px solid #ddd;padding:4px 8px;text-align:left;vertical-align:top;font-size:13px}
+th{background:#f3f3f3;white-space:nowrap}.v{color:#fff;padding:1px 8px;border-radius:9px;font-size:12px;white-space:nowrap}
+.big{font-size:18px;padding:4px 14px}.warn{background:#fff4e0;border-left:4px solid #f0a020;padding:6px 10px;margin:4px 0;font-size:13px}
+.noai{color:#d32f2f;font-weight:bold}pre{background:#f7f7f7;padding:6px;overflow:auto;font-size:12px;margin:2px 0}
+.add{background:#dcfce0}.del{background:#ffe1e1}.sum{white-space:pre-wrap;background:#f5f8ff;padding:8px 12px;border-radius:6px}
+details{margin:4px 0}summary{cursor:pointer;color:#555}</style></head><body>"""]
+    out.append(u"<h1>횡전개 코드리뷰 보고서</h1><p>%s</p>" % e(r["at"]))
+    out.append(u"<p>%s &nbsp; 파일 %d개 &nbsp; 항목: %s</p>" % (
+        chip(sm["worst"], sm["overall"], True), sm["files"],
+        u" · ".join(u"%s %d" % (k, v) for k, v in sm["items"].items() if v) or u"-"))
+    if sm["no_ai_files"]:
+        out.append(u'<p class="noai">AI 검증 미수행 파일 %d개 - 규칙 기반 결과로 대체됨</p>' % sm["no_ai_files"])
+    out.append(u"<table><tr><th></th><th>원본</th><th>횡전개</th></tr>")
+    for key, title in (("label", u"건"), ("status", u"상태"), ("method", u"추출 방식"), ("repo", u"레포"),
+                       ("files", u"변경 파일 수")):
+        out.append(u"<tr><th>%s</th><td>%s</td><td>%s</td></tr>" % (title, e(r["source"][key]), e(r["target"][key])))
+    out.append(u"<tr><th>커밋</th>" + u"".join(
+        u"<td>%s</td>" % u"<br>".join(u"%s %s (%s)%s" % (e(c["sha"][:10]), e(c["subject"]), e(c["author"]),
+                                                        u"" if c["has_id"] else u" ⚠ID없음")
+                                     for c in r[side]["commits"][:60]) for side in ("source", "target")) + u"</tr>")
+    out.append(u"</table>")
+    for side, title in (("source", u"원본"), ("target", u"횡전개")):
+        for w in r[side]["warnings"]:
+            out.append(u'<div class="warn">%s: %s</div>' % (title, e(w)))
+    if r["excluded"]:
+        out.append(u'<div class="warn">제외된 파일 %d개: %s</div>' % (
+            len(r["excluded"]), e(u", ".join(x["path"] for x in r["excluded"][:30]))))
+    out.append(u"<h2>파일별 판정</h2><table><tr><th>판정</th><th>파일</th><th>매칭 근거</th><th>AI</th></tr>")
+    for p in r["pairs"]:
+        out.append(u"<tr><td>%s</td><td>%s</td><td>%s</td><td%s>%s</td></tr>" % (
+            chip(p["final"]), e(pair_name(p)), e(p["basis"]),
+            u' class="noai"' if p["ai"]["status"] in ("failed", "partial") else u"", e(AI_STATUS[p["ai"]["status"]])))
+    out.append(u"</table>")
+    for p in r["pairs"]:
+        out.append(u"<h2>%s %s</h2><p>원본: %s<br>횡전개: %s<br>근거: %s</p>" % (
+            chip(p["final"]), e(pair_name(p)), e(p["source"]["path"] if p["source"] else u"-"),
+            e(p["target"]["path"] if p["target"] else u"-"), e(p["basis"])))
+        if p["ai"]["status"] in ("failed", "partial"):
+            out.append(u'<p class="noai">%s: %s</p>' % (AI_STATUS[p["ai"]["status"]], e(p["ai"]["error"])))
+        if p["ai"]["summary"]:
+            out.append(u'<div class="sum">%s</div>' % e(p["ai"]["summary"]))
+        out.append(u"<table><tr><th>항목</th><th>판정</th><th>규칙</th><th>근거</th></tr>")
+        for it in p["items"]:
+            out.append(u"<tr><td>%s</td><td>%s%s</td><td>%s %.2f</td><td>%s%s</td></tr>" % (
+                e(it["id"]), chip(it["final"]), u"" if it["ai"] else u' <span class="noai">(규칙)</span>',
+                e(it["rule"]), it["score"], e(it["reason"] or RULE_TEXT.get(it["rule"])),
+                (u"<br>" + e(it["note"])) if it["note"] else u""))
+        out.append(u"</table>")
+        for it in p["items"]:
+            blocks = []
+            for f, idx, t in ((p["source"], it["s"], u"원본"), (p["target"], it["t"], u"횡전개")):
+                if f is not None and idx is not None:
+                    h = f["hunks"][idx]
+                    rows = u"\n".join(u'<span class="%s">%s</span>' % (
+                        "add" if l[:1] == "+" else "del" if l[:1] == "-" else "", e(l)) for l in h["lines"])
+                    blocks.append(u"<b>%s</b><pre>%s\n%s</pre>" % (t, e(h["header"]), rows))
+            if blocks:
+                out.append(u"<details><summary>%s diff 보기</summary>%s</details>" % (e(it["id"]), u"".join(blocks)))
+    out.append(u"</body></html>")
+    return u"\n".join(out)
+
+
+# =============================================================================
+# 9. 빌드
+# =============================================================================
 
 def build():
-    """실행 파일 빌드.
-        crossreview.pyz       항상 만든다 (표준 라이브러리 zipapp). Python 이 있는 PC 면 어디서든 실행된다.
-        dist/crossreview.exe  PyInstaller 가 설치돼 있으면 함께 만든다 (Python 없는 PC 용, 빌드한 OS 용으로 나온다).
-    """
+    """실행 파일 빌드 -> dist/crossreview.exe (콘솔 창 없는 단일 exe). 빌드하는 PC 에만 PyInstaller 필요."""
     here = os.path.dirname(os.path.abspath(__file__))
-    target = os.path.join(here, "crossreview.pyz")
-    stage = tempfile.mkdtemp(prefix="crossreview-build-")
-    try:
-        for name in ("crossreview.py", "ui.html"):
-            shutil.copy(os.path.join(here, name), os.path.join(stage, name))
-        with open(os.path.join(stage, "__main__.py"), "w") as fp:
-            fp.write("import sys\nimport crossreview\nsys.exit(crossreview.main())\n")
-        zipapp.create_archive(stage, target, interpreter="/usr/bin/env python3", compressed=True)
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
-    print(u"완료: %s" % target)
-
     try:
         import PyInstaller.__main__ as pyinstaller
     except ImportError:
-        print(u"(PyInstaller 가 없어 exe 는 건너뜀. 필요하면 빌드하는 PC 에서: pip install pyinstaller)")
-        return 0
-    pyinstaller.run([os.path.join(here, "crossreview.py"), "--onefile", "--name", "crossreview",
-                     "--add-data", os.path.join(here, "ui.html") + os.pathsep + ".",
+        print(u"PyInstaller 가 없습니다. 빌드하는 PC 에서: pip install pyinstaller")
+        return 1
+    pyinstaller.run([os.path.join(here, "ui.py"), "--onefile", "--windowed", "--name", "crossreview",
+                     "--paths", here,
                      "--distpath", os.path.join(here, "dist"),
                      "--workpath", os.path.join(here, "build"),
                      "--specpath", os.path.join(here, "build"),
@@ -662,11 +1486,7 @@ def build():
     return 0
 
 
-def main():
-    if sys.stdout and hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(errors="replace")
-    return build() if sys.argv[1:] == ["build"] else serve()
-
-
 if __name__ == "__main__":
-    sys.exit(main())
+    if sys.argv[1:] == ["build"]:
+        sys.exit(build())
+    print(__doc__)

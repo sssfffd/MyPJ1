@@ -2,5 +2,6 @@ __pycache__/
 *.pyc
 crossreview_out/
 settings.json
+state.json
 build/
 dist/
