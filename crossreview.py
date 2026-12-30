@@ -12,8 +12,9 @@ crossreview - 크로스 레포 횡전개 코드리뷰 비교 (내부 로직 전�
     2. 추출 방식    plan_case()       브랜치 존재 여부를 보고 (a) 브랜치 누적 diff / (b) 머지 커밋 diff 를 자동 선택
                                       (c) PR 번호는 머지 기록 -> Bitbucket API -> PR ref 순으로 (a)/(b) 로 바꾼다
     3. diff 추출    extract()         구간이 여러 개(머지 후 재커밋 등)면 임시 인덱스에서 누적해 하나의 diff 로 만든다
-    4. 규칙 비교    compare()         파일 매칭(경로 정규화) -> hunk 매칭(위치 무관 유사도) -> 내용 유사도
-    5. AI 검증      review_pair_ai()  파일 단위로 hunk 를 묶어 사내 AI 에 판정 요청 (분할/재시도/타임아웃/폴백/로그)
+    4. 짝짓기       compare()         AI 에 보낼 묶음: 파일 매칭(경로 정규화) -> hunk 매칭(위치 무관 유사도). 판정은 하지 않음
+    5. AI 검증      ai_review()       파일 단위로 hunk 를 묶어 사내 AI 에 판정 요청 (분할/재시도/타임아웃/로그)
+                                      AI 가 끝내 실패하면 비교를 중단하고 결과를 만들지 않는다 (화면에 경고창)
     6. 저장         <output_dir>/<실행ID>/ 에 result.json, report.html, source.diff, target.diff, ai_calls.jsonl
 
 코드 구성 (위에서부터)
@@ -22,7 +23,7 @@ crossreview - 크로스 레포 횡전개 코드리뷰 비교 (내부 로직 전�
     3. git 기본
     4. 건 검색 / 추출 방식 결정
     5. diff 추출
-    6. 규칙 기반 비교
+    6. 비교 묶음 만들기 (짝짓기)
     7. AI 검증
     8. 저장 / 보고서
     9. diff 화면용 정렬
@@ -82,9 +83,10 @@ DEFAULT_SETTINGS = {
     "cross_file_threshold": 0.75,              # 다른 파일로 옮겨간 변경 찾기
     "diff_context": 3,
 
-    # --- AI ---
-    "use_ai": True,
-    "ai_skip_identical": True,                 # 규칙상 전부 '동일' 인 파일은 AI 호출 생략
+    # --- AI (call_llm() 이 사용. 사내 API 형식이 다르면 call_llm() 을 고친다) ---
+    "ai_url": "",                              # 예) http://ai.company.com/v1/chat/completions
+    "ai_model": "",                            # 예) company-llm
+    "ai_api_key_env": "AI_API_KEY",            # API 키를 담은 환경 변수 이름 (키를 이 파일에 적지 않는다)
     "max_prompt_chars": 30000,                 # 프롬프트 1회 최대 글자수 (시스템 프롬프트 포함). 넘으면 나눠서 보낸다
     "ai_timeout_sec": 180,
     "ai_retries": 2,                           # 실패 시 재시도 횟수
@@ -143,7 +145,7 @@ def save_state(state):
 SYSTEM_PROMPT = u"""\
 당신은 횡전개(같은 기능을 다른 레포/브랜치에 옮겨 적용하는 작업) 품질을 검증하는 코드 리뷰어입니다.
 [원본] 은 기능을 처음 개발한 레포의 변경, [횡전개] 는 같은 내용을 다른 레포에 적용한 변경입니다.
-변경은 hunk(변경 블록) 단위로 주어지며, 각 항목에는 프로그램이 규칙 기반으로 매칭한 결과와 근거가 붙어 있습니다.
+변경은 hunk(변경 블록) 단위로 주어지며, 각 항목에는 프로그램이 어떤 원본/횡전개 hunk 를 짝지었는지(매칭 근거, 유사도)가 붙어 있습니다.
 
 판정 기준 (항목마다 하나를 고른다)
 - 정상: 동일한 로직이 레포 환경 차이(경로, 패키지/모듈명, 건 ID, 설정값, 주변 코드 차이 등)만큼만 다르게 적용됨
@@ -151,7 +153,8 @@ SYSTEM_PROMPT = u"""\
 - 변경: 횡전개에 대응되는 변경은 있으나 로직이 다르게 바뀜 (환경 차이로 설명되지 않음)
 - 추가: 횡전개에만 있는 변경. reason 에 추가된 사유를 추정해 함께 적는다
 
-규칙 기반 매칭은 틀릴 수 있다. 매칭이 잘못됐다고 판단되면 reason 에 그렇게 적는다.
+매칭은 텍스트 유사도로 짝지은 것이라 틀릴 수 있다. 매칭이 잘못됐다고 판단되면 reason 에 그렇게 적고 실제 내용으로 판정한다.
+모든 항목 id 에 대해 빠짐없이 판정한다.
 
 응답은 아래 JSON 하나만 출력한다 (코드 블록 없이).
 {"items": [{"id": "P1", "verdict": "정상|누락|변경|추가", "reason": "한두 문장 근거"}],
@@ -160,22 +163,36 @@ SYSTEM_PROMPT = u"""\
 
 
 def call_llm(system_prompt, user_prompt):
-    """★ 사내 AI API 호출을 여기에 구현한다. 응답 문자열을 돌려주면 된다.
+    """★★★ 사내 AI API 호출 - 환경에 맞게 이 함수만 고치면 된다. ★★★
 
-    - 타임아웃/재시도/실패 시 폴백/호출 이력 로그는 바깥(ask_ai)에서 처리하므로 여기서는 호출만 하면 된다.
-    - 실패하면 예외를 던진다 -> 재시도 후에도 실패하면 해당 파일은 규칙 기반 결과로 대체되고 'AI 검증 미수행' 표시.
+    받는 것 : system_prompt (판정 기준, 고정), user_prompt (파일 하나의 hunk 들)
+    돌려줄 것: AI 응답 문자열 (SYSTEM_PROMPT 가 요구한 JSON 문자열)
+    실패하면 : 예외를 던진다 -> 재시도(settings.json ai_retries) 후에도 실패하면 비교를 중단하고 화면에 경고창.
+              타임아웃(ai_timeout_sec), 재시도, 호출 이력 로그는 바깥(ask_ai)에서 처리하므로 여기서는 호출만 한다.
 
-    예) 표준 라이브러리로 HTTP API 호출
-
-        body = json.dumps({"model": "...", "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt}]})
-        req = urllib.request.Request("http://ai.internal/v1/chat/completions", body.encode("utf-8"),
-                                     {"Content-Type": "application/json", "Authorization": "Bearer ..."})
-        with urllib.request.urlopen(req, timeout=170) as r:
-            return json.loads(r.read().decode("utf-8"))["choices"][0]["message"]["content"]
+    아래는 OpenAI 호환 chat/completions 형식 예시다. settings.json 의 ai_url / ai_model 과
+    환경 변수(ai_api_key_env, 기본 AI_API_KEY)를 읽는다. 사내 API 형식이 다르면 요청 body 와
+    응답에서 글자를 꺼내는 부분만 바꾸면 된다.
     """
-    raise NotImplementedError(u"AI 가 아직 연결되지 않았습니다 (crossreview.py 의 call_llm() 구현 필요)")
+    s = load_settings()
+    url = (s.get("ai_url") or "").strip()
+    if not url:
+        raise AIConfigError(u"AI API 주소가 설정되지 않았습니다 (settings.json 의 ai_url)")
+    headers = {"Content-Type": "application/json"}
+    key = os.environ.get(s.get("ai_api_key_env") or "", "")
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    body = {"model": s.get("ai_model") or "",
+            "messages": [{"role": "system", "content": system_prompt},
+                         {"role": "user", "content": user_prompt}],
+            "temperature": 0}
+    req = urllib.request.Request(url, json.dumps(body).encode("utf-8"), headers)
+    try:
+        with urllib.request.urlopen(req, timeout=float(s.get("ai_timeout_sec", 180))) as r:
+            data = json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(u"HTTP %d %s" % (e.code, e.read()[:300].decode("utf-8", "replace")))
+    return data["choices"][0]["message"]["content"]
 
 
 # =============================================================================
@@ -184,6 +201,14 @@ def call_llm(system_prompt, user_prompt):
 
 class UserError(Exception):
     """화면에 그대로 보여줄 오류."""
+
+
+class AIError(UserError):
+    """AI API 가 동작하지 않음 -> 비교를 중단하고 화면에 경고창."""
+
+
+class AIConfigError(NotImplementedError):
+    """설정 문제라 재시도해도 소용없는 오류 (call_llm 에서 던지면 재시도하지 않는다)."""
 
 
 def _decode(data):
@@ -821,8 +846,9 @@ def extract(repo, plan, selected=None, s=None):
 
 
 # =============================================================================
-# 6. 규칙 기반 비교
+# 6. 비교 묶음 만들기 (AI 호출 전, 로컬)
 #    1차 파일 매칭(경로 정규화) -> 2차 hunk 매칭(위치 무관 유사도) -> 3차 내용 유사도
+#    어떤 원본/횡전개 hunk 끼리 AI 에 같이 보낼지 정하는 용도. 판정(정상/누락/...)은 AI 만 한다.
 # =============================================================================
 
 def id_regex(case_id):
@@ -948,8 +974,7 @@ def match_hunks(sf, tf, na, nb, s):
     th = tf["hunks"] if tf else []
     ss = [hunk_sig(h, na) for h in sh]
     ts = [hunk_sig(h, nb) for h in th]
-    skip_s = set(i for i, x in enumerate(ss) if not x)       # 공백만 바뀐 hunk
-    skip_t = set(j for j, x in enumerate(ts) if not x)
+    skip_s, skip_t = set(), set()
     thr, same = s.get("hunk_match_threshold", 0.5), s.get("identical_threshold", 0.97)
     scores = [(similarity(ss[i], ts[j], thr), i, j)
               for i in range(len(sh)) if i not in skip_s for j in range(len(th)) if j not in skip_t]
@@ -973,36 +998,28 @@ def match_hunks(sf, tf, na, nb, s):
     return items, len(skip_s) + len(skip_t)
 
 
-RULE_TEXT = {u"동일": u"규칙상 동일한 변경", u"유사": u"비슷한 변경이 있으나 내용이 다름 - 확인 필요",
-             u"누락": u"횡전개에서 대응되는 변경을 찾지 못함", u"추가": u"원본에 없는 변경"}
-RULE_TO_FINAL = {u"동일": u"정상", u"유사": u"확인 필요", u"누락": u"누락", u"추가": u"추가"}
-SEVERITY = [u"누락", u"변경", u"확인 필요", u"추가", u"정상"]
+SEVERITY = [u"누락", u"변경", u"추가", u"정상"]
+OVERALL = {u"누락": u"누락 있음", u"변경": u"확인 필요 (로직 변경)", u"추가": u"적용 완료 (횡전개에만 있는 변경 있음)",
+           u"정상": u"적용 완료"}
 
 
 def _worst(verdicts):
-    vs = [v for v in verdicts if v]
-    return min(vs, key=lambda v: SEVERITY.index(v) if v in SEVERITY else 2) if vs else u"정상"
+    vs = [v for v in verdicts if v in SEVERITY]
+    return min(vs, key=SEVERITY.index) if vs else u"정상"
 
 
 def finalize(result):
-    """항목/파일/전체 최종 판정 (AI 판정 우선, 없으면 규칙 결과로 대체)."""
+    """항목/파일/전체 판정 집계. 판정은 전부 AI 가 한 것만 쓴다."""
     totals = dict((k, 0) for k in SEVERITY)
-    no_ai = 0
     for p in result["pairs"]:
         for it in p["items"]:
-            it["final"] = it["ai"] or RULE_TO_FINAL[it["rule"]]
+            it["final"] = it["ai"]
             totals[it["final"]] += 1
         p["final"] = _worst(it["final"] for it in p["items"])
-        p["rule_verdict"] = _worst(RULE_TO_FINAL[it["rule"]] for it in p["items"])
-        if p["ai"]["status"] in ("failed", "partial"):
-            no_ai += 1
+    result["pairs"].sort(key=lambda p: SEVERITY.index(p["final"]))
     worst = _worst(p["final"] for p in result["pairs"])
-    overall = {u"누락": u"누락 있음", u"변경": u"확인 필요 (로직 변경)", u"확인 필요": u"확인 필요",
-               u"추가": u"적용 완료 (횡전개에만 있는 변경 있음)", u"정상": u"적용 완료"}[worst]
-    if not result["pairs"]:
-        overall = u"비교할 변경 없음"
-    result["summary"] = {"overall": overall, "worst": worst, "items": totals, "no_ai_files": no_ai,
-                         "files": len(result["pairs"])}
+    result["summary"] = {"overall": OVERALL[worst] if result["pairs"] else u"비교할 변경 없음", "worst": worst,
+                         "items": totals, "files": len(result["pairs"])}
     return result
 
 
@@ -1030,12 +1047,20 @@ def _cross_file(pairs, na, nb, s):
 
 def compare(src, dst, opts=None, progress=None, cancel=None):
     """src/dst = {"repo", "candidate", "plan", "selected": [sha] | None}
-    opts = 화면의 상세 설정 {"ignore_id", "exclude", "use_ai", "extra"} (settings.json 값을 덮어씀)
-    progress(msg, frac) 로 진행 상황 전달, cancel(threading.Event) 이 set 되면 AI 검증 중단."""
+    opts = 화면의 상세 설정 {"ignore_id", "exclude", "extra"} (settings.json 값을 덮어씀)
+    progress(msg, frac) 로 진행 상황 전달, cancel(threading.Event) 이 set 되면 중단.
+    AI 호출이 하나라도 끝내 실패하면 AIError - 결과는 저장하지 않는다."""
     s = load_settings()
     s.update(dict((k, v) for k, v in (opts or {}).items() if v is not None))
     say = progress or (lambda msg, frac=None: None)
+    log = []
 
+    say(u"AI 연결 확인 중...")
+    try:
+        check_ai(s, log)
+    except AIError:
+        save_failed_log(s, log)
+        raise
     say(u"원본 diff 추출 중...")
     A = extract(src["repo"], src["plan"], src.get("selected"), s)
     say(u"횡전개 diff 추출 중...")
@@ -1056,20 +1081,20 @@ def compare(src, dst, opts=None, progress=None, cancel=None):
         return out
     fa, fb = keep(A["files"], "source"), keep(B["files"], "target")
 
-    say(u"파일 / hunk 매칭 중...")
-    pairs, ws_skipped = [], 0
+    # AI 에 보낼 묶음 만들기: 어떤 원본/횡전개 파일·hunk 끼리 비교할지 짝짓는다 (판정은 하지 않음)
+    say(u"비교할 파일 / hunk 짝짓는 중...")
+    pairs = []
     for i, j, basis in match_files(fa, fb, na, nb, s):
         sf, tf = (fa[i] if i is not None else None), (fb[j] if j is not None else None)
-        items, skipped = match_hunks(sf, tf, na, nb, s)
-        ws_skipped += skipped
-        if not items and ((sf and sf["binary"]) or (tf and tf["binary"])):
-            items = [{"id": "B1", "type": "pair" if sf and tf else ("source" if sf else "target"),
-                      "s": None, "t": None, "score": 0.0, "rule": u"유사" if sf and tf else (u"누락" if sf else u"추가"),
-                      "ai": None, "reason": u"바이너리 파일 - 내용 비교 불가", "note": u""}]
+        items, _ = match_hunks(sf, tf, na, nb, s)
+        if not items:                                    # 바이너리, 이름/권한만 바뀐 파일도 AI 가 판정
+            binary = (sf and sf["binary"]) or (tf and tf["binary"])
+            items = [{"id": "F1", "type": "pair" if sf and tf else ("source" if sf else "target"),
+                      "s": None, "t": None, "score": 0.0, "rule": u"-", "ai": None, "reason": u"",
+                      "note": u"바이너리 파일 - 내용 비교 불가" if binary else u"내용 변경 없음 (이름/권한 변경 등)"}]
         pairs.append({"source": sf, "target": tf, "basis": basis, "items": items,
-                      "ai": {"status": "pending" if items else "skipped", "summary": u"", "error": u"", "calls": 0}})
+                      "ai": {"status": "pending", "summary": u"", "calls": 0}})
     _cross_file(pairs, na, nb, s)
-    pairs.sort(key=lambda p: SEVERITY.index(_worst(RULE_TO_FINAL[it["rule"]] for it in p["items"])))
 
     def side(c, x):
         sel = set(c["selected"]) if c.get("selected") is not None else None
@@ -1080,36 +1105,27 @@ def compare(src, dst, opts=None, progress=None, cancel=None):
                 "commits": [dict((k, e[k]) for k in ("sha", "author", "date", "subject", "has_id"))
                             for e in c["plan"]["commits"] if sel is None or e["sha"] in sel],
                 "files": len(x["files"])}
-    result = {"version": 2, "at": datetime.datetime.now().replace(microsecond=0).isoformat(" "),
+    result = {"version": 3, "at": datetime.datetime.now().replace(microsecond=0).isoformat(" "),
               "source": side(src, A), "target": side(dst, B),
-              "options": dict((k, s.get(k)) for k in ("ignore_id", "exclude", "use_ai", "extra",
+              "options": dict((k, s.get(k)) for k in ("ignore_id", "exclude", "extra",
                                                        "hunk_match_threshold", "identical_threshold")),
-              "excluded": excl, "whitespace_only_hunks": ws_skipped, "pairs": pairs}
+              "excluded": excl, "pairs": pairs}
+
+    try:
+        for n, p in enumerate(pairs):
+            if cancel is not None and cancel.is_set():
+                raise UserError(u"사용자가 중지했습니다. 결과는 저장하지 않았습니다.")
+            say(u"AI 검증 중 (%d/%d) %s" % (n + 1, len(pairs), pair_name(p)), float(n) / max(1, len(pairs)))
+            p["ai"] = ai_review(result, n, s.get("extra", u""), s, cancel, log)
+    except UserError:
+        save_failed_log(s, log)
+        raise
+
     finalize(result)
     folder = new_run_folder(result, s)
     _write(os.path.join(folder, "source.diff"), A["patch"])
     _write(os.path.join(folder, "target.diff"), B["patch"])
-    save_result(result)
-
-    if s.get("use_ai"):
-        todo = [k for k, p in enumerate(pairs) if p["ai"]["status"] == "pending"]
-        for n, k in enumerate(todo):
-            if cancel is not None and cancel.is_set():
-                break
-            p = pairs[k]
-            if s.get("ai_skip_identical") and all(it["rule"] == u"동일" for it in p["items"]):
-                p["ai"].update(status="skipped", summary=u"규칙 비교 결과 모두 동일 - AI 검증 생략")
-                continue
-            say(u"AI 검증 중 (%d/%d) %s" % (n + 1, len(todo), pair_name(p)), float(n) / max(1, len(todo)))
-            review_pair_ai(result, k, s.get("extra", u""), s, cancel, save=False)
-            finalize(result)
-            save_result(result)
-    for p in pairs:
-        if p["ai"]["status"] == "pending":
-            p["ai"]["status"] = "off" if not s.get("use_ai") else "failed"
-            if s.get("use_ai"):
-                p["ai"]["error"] = u"사용자가 중지함"
-    finalize(result)
+    write_ai_log(folder, log)
     save_result(result)
     say(u"완료", 1.0)
     return result
@@ -1118,10 +1134,6 @@ def compare(src, dst, opts=None, progress=None, cancel=None):
 # =============================================================================
 # 7. AI 검증
 # =============================================================================
-
-class AIError(Exception):
-    pass
-
 
 def _hunk_block(f, idx, limit):
     if f is None or idx is None:
@@ -1160,12 +1172,11 @@ def build_prompts(result, k, extra, s):
 
     blocks = []
     for it in p["items"]:
-        desc = {"pair": u"규칙 매칭: 유사도 %.2f (%s)" % (it["score"], it["rule"]),
+        desc = {"pair": u"매칭: 유사도 %.2f" % it["score"],
                 "source": u"원본에만 있음 - 횡전개 같은 파일에서 대응 hunk 를 찾지 못함",
                 "target": u"횡전개에만 있음 - 원본에서 대응 hunk 를 찾지 못함"}[it["type"]]
-        for extra_info in (it["note"], it["reason"] if not it["ai"] else u""):
-            if extra_info:
-                desc += u" / " + extra_info
+        if it["note"]:
+            desc += u" / " + it["note"]
         body = u"### %s (%s)\n" % (it["id"], desc)
         if it["type"] in ("pair", "source"):
             body += u"[원본 hunk]\n```diff\n%s\n```\n" % _hunk_block(sf, it["s"], per)
@@ -1189,8 +1200,9 @@ def build_prompts(result, k, extra, s):
     return out
 
 
-def ask_ai(system, user, meta, s, cancel=None, log_dir=None):
-    """call_llm + 타임아웃 + 재시도 + 호출 이력 로그. 끝내 실패하면 AIError."""
+def ask_ai(system, user, meta, s, cancel=None, log=None, check=None):
+    """call_llm + 타임아웃 + 재시도 + 호출 이력 로그.
+    check(answer) 가 오류 문구를 돌려주면(응답 형식 오류 등) 실패로 보고 재시도한다. 끝내 실패하면 AIError."""
     retries, timeout = int(s.get("ai_retries", 2)), float(s.get("ai_timeout_sec", 180))
     last = u""
     for attempt in range(1, retries + 2):
@@ -1199,7 +1211,7 @@ def ask_ai(system, user, meta, s, cancel=None, log_dir=None):
         def run():
             try:
                 box["answer"] = call_llm(system, user)
-            except NotImplementedError as e:
+            except NotImplementedError as e:             # 설정 문제 (재시도 의미 없음)
                 box["error"], box["fatal"] = u"%s" % e, True
             except Exception as e:                       # 사용자 구현의 어떤 예외든 실패로 처리
                 box["error"] = u"%s: %s" % (type(e).__name__, e)
@@ -1213,17 +1225,33 @@ def ask_ai(system, user, meta, s, cancel=None, log_dir=None):
             box["error"], answer = u"시간 초과 (%d초)" % timeout, None
         elif answer is not None and not isinstance(answer, str):
             box["error"], answer = u"call_llm() 이 문자열이 아닌 값을 돌려줌", None
+        elif answer is not None and check is not None:
+            bad = check(answer)
+            if bad:
+                box["error"] = bad
+        ok = answer is not None and not box.get("error")
         last = box.get("error", u"")
-        log_ai_call(log_dir, s, dict(meta, attempt=attempt, ok=answer is not None, error=last,
-                                     seconds=round(time.time() - t0, 2), prompt_chars=len(system) + len(user),
-                                     system=system, user=user, response=answer))
-        if answer is not None:
+        rec = dict(meta, at=datetime.datetime.now().isoformat(" ", "seconds"), attempt=attempt, ok=ok, error=last,
+                   seconds=round(time.time() - t0, 2), prompt_chars=len(system) + len(user),
+                   system=system, user=user, response=answer)
+        if log is not None:
+            log.append(rec)
+        log_ai_history(s, rec)
+        if ok:
             return answer
         if box.get("fatal") or (cancel is not None and cancel.is_set()):
             break
         if attempt <= retries:
             time.sleep(float(s.get("ai_retry_wait_sec", 5)) * attempt)
-    raise AIError(last)
+    raise AIError(last or u"알 수 없는 오류")
+
+
+def check_ai(s=None, log=None):
+    """AI 연결 확인 (짧은 요청 하나). 안 되면 AIError."""
+    s = s or load_settings()
+    ask_ai(u"연결 확인용 요청입니다.", u"OK 라고만 답하세요.", {"file": u"(연결 확인)", "part": "-", "items": []},
+           dict(s, ai_retries=0), None, log)
+    return True
 
 
 VERDICTS = [u"누락", u"변경", u"추가", u"정상"]
@@ -1251,54 +1279,57 @@ def parse_ai(text):
     return {"items": items, "summary": u"%s" % d.get("summary", "")}
 
 
-def review_pair_ai(result, k, extra=u"", s=None, cancel=None, save=True):
-    """파일 하나 AI 검증. 실패한 항목은 규칙 결과를 유지하고 'AI 검증 미수행' 으로 표시한다."""
-    s = s or load_settings()
+def ai_review(result, k, extra, s, cancel=None, log=None):
+    """파일 하나 AI 검증 -> pair["ai"] 에 넣을 dict. 항목 판정은 result 의 항목에 기록한다.
+    실패하면 AIError (result 는 바꾸지 않는다)."""
     p = result["pairs"][k]
-    for it in p["items"]:
-        it["ai"] = None
-        if it.get("ai_reason"):
-            it["reason"] = u""
-    summaries, errors, answers, calls = [], [], [], 0
     prompts = build_prompts(result, k, extra, s)
+    verdicts, summaries, answers = {}, [], []
     for n, (user, ids) in enumerate(prompts):
         if cancel is not None and cancel.is_set():
-            errors.append(u"사용자가 중지함")
-            break
+            raise UserError(u"사용자가 중지했습니다.")
+
+        def check(answer, ids=ids):
+            parsed = parse_ai(answer)
+            if parsed is None:
+                return u"AI 응답이 JSON 형식이 아님: %s" % answer.strip()[:200]
+            missing = [i for i in ids if i not in parsed["items"]]
+            if missing:
+                return u"AI 응답에 판정이 빠진 항목: %s" % ", ".join(missing)
+            return None
         meta = {"file": pair_name(p), "part": "%d/%d" % (n + 1, len(prompts)), "items": ids}
         try:
-            answer = ask_ai(SYSTEM_PROMPT, user, meta, s, cancel, result.get("folder"))
+            answer = ask_ai(SYSTEM_PROMPT, user, meta, s, cancel, log, check)
         except AIError as e:
-            errors.append(u"%s" % e)
-            continue
-        calls += 1
-        answers.append(answer)
+            raise AIError(u"%s (파일: %s)" % (e, pair_name(p)))
         parsed = parse_ai(answer)
-        if parsed is None:
-            errors.append(u"AI 응답이 JSON 형식이 아님 (원문을 의견에 표시)")
-            summaries.append(answer)
-            continue
-        for it in p["items"]:
-            if it["id"] in parsed["items"]:
-                it["ai"], it["reason"] = parsed["items"][it["id"]]
-                it["ai_reason"] = True
+        answers.append(answer)
+        verdicts.update(parsed["items"])
         if parsed["summary"]:
             summaries.append(parsed["summary"])
-    missing = [it["id"] for it in p["items"] if it["ai"] is None]
-    if not calls or (missing and len(missing) == len(p["items"])):
-        status = "failed"
-    elif missing:
-        status = "partial"
-        errors.append(u"AI 판정이 없는 항목: %s (규칙 결과로 대체)" % ", ".join(missing))
-    else:
-        status = "done"
-    p["ai"] = {"status": status, "summary": u"\n\n".join(summaries), "error": u"\n".join(errors),
-               "calls": calls, "extra": extra or u"", "prompts": [u for u, _ in prompts], "answers": answers,
-               "at": datetime.datetime.now().replace(microsecond=0).isoformat(" ")}
-    if save:
-        finalize(result)
-        save_result(result)
-    return p
+    for it in p["items"]:
+        it["ai"], it["reason"] = verdicts[it["id"]]
+    return {"status": "done", "summary": u"\n\n".join(summaries), "calls": len(prompts), "extra": extra or u"",
+            "prompts": [u for u, _ in prompts], "answers": answers,
+            "at": datetime.datetime.now().replace(microsecond=0).isoformat(" ")}
+
+
+def review_again(result, k, extra, s=None, cancel=None):
+    """파일 하나만 AI 다시 검증. 실패하면 AIError 이고 기존 결과는 그대로 둔다."""
+    s = s or load_settings()
+    work = json.loads(json.dumps(result))
+    log = []
+    try:
+        work["pairs"][k]["ai"] = ai_review(work, k, extra, s, cancel, log)
+    except UserError:
+        save_failed_log(s, log)
+        raise
+    finalize(work)
+    write_ai_log(result["folder"], log, append=True)
+    result.clear()
+    result.update(work)
+    save_result(result)
+    return result
 
 
 # =============================================================================
@@ -1355,7 +1386,7 @@ def load_result(folder):
             r = json.load(fp)
     except (OSError, ValueError):
         raise UserError(u"결과 파일을 읽을 수 없습니다: %s" % path)
-    if r.get("version") != 2:
+    if r.get("version") != 3:
         raise UserError(u"이전 버전 결과 파일이라 열 수 없습니다: %s" % path)
     r["folder"] = folder
     return r
@@ -1365,33 +1396,54 @@ def list_runs(limit=100):
     out = load_settings()["output_dir"]
     if not os.path.isdir(out):
         return []
-    names = [n for n in os.listdir(out) if os.path.isfile(os.path.join(out, n, "result.json"))]
+    names = [n for n in os.listdir(out) if not n.startswith("_") and os.path.isfile(os.path.join(out, n, "result.json"))]
     return [os.path.join(out, n) for n in sorted(names, reverse=True)[:limit]]
 
 
-def log_ai_call(folder, s, rec):
-    rec = dict(rec, at=datetime.datetime.now().isoformat(" ", "seconds"))
+def log_ai_history(s, rec):
+    """<output_dir>/ai_history.log 에 한 줄 (성공/실패 모두)."""
     with _lock:
         try:
-            if folder:
-                with io.open(os.path.join(folder, "ai_calls.jsonl"), "a", encoding="utf-8") as fp:
-                    fp.write(json.dumps(rec, ensure_ascii=False) + u"\n")
             out = s["output_dir"]
             if not os.path.isdir(out):
                 os.makedirs(out)
             with io.open(os.path.join(out, "ai_history.log"), "a", encoding="utf-8") as fp:
-                fp.write(u"%s\t%s\t%s\t%s\ttry=%s\t%ss\t%d자\t%s\n" % (
-                    rec["at"], os.path.basename(folder or ""), rec.get("file"), rec.get("part"),
-                    rec.get("attempt"), rec.get("seconds"), rec.get("prompt_chars", 0),
-                    u"OK" if rec.get("ok") else u"FAIL " + (rec.get("error") or u"")))
+                fp.write(u"%s\t%s\t%s\ttry=%s\t%ss\t%d자\t%s\n" % (
+                    rec["at"], rec.get("file"), rec.get("part"), rec.get("attempt"), rec.get("seconds"),
+                    rec.get("prompt_chars", 0), u"OK" if rec.get("ok") else u"FAIL " + (rec.get("error") or u"")))
         except OSError:
             pass
 
 
-VERDICT_COLOR = {u"누락": "#d32f2f", u"변경": "#e65100", u"확인 필요": "#c79100", u"추가": "#1565c0",
-                 u"정상": "#2e7d32"}
-AI_STATUS = {"done": u"AI 검증", "partial": u"AI 일부 미수행", "failed": u"AI 검증 미수행",
-             "skipped": u"AI 생략(규칙상 동일)", "off": u"AI 끔", "pending": u"AI 대기"}
+def write_ai_log(folder, log, append=False):
+    with io.open(os.path.join(folder, "ai_calls.jsonl"), "a" if append else "w", encoding="utf-8") as fp:
+        for rec in log:
+            fp.write(json.dumps(rec, ensure_ascii=False) + u"\n")
+
+
+def save_failed_log(s, log):
+    """AI 실패로 중단된 실행의 호출 기록 -> <output_dir>/_ai_failed/<시각>.jsonl (원인 확인용)."""
+    if not log:
+        return
+    try:
+        folder = os.path.join(s["output_dir"], "_ai_failed")
+        if not os.path.isdir(folder):
+            os.makedirs(folder)
+        with io.open(os.path.join(folder, datetime.datetime.now().strftime("%Y%m%d_%H%M%S") + ".jsonl"),
+                     "w", encoding="utf-8") as fp:
+            for rec in log:
+                fp.write(json.dumps(rec, ensure_ascii=False) + u"\n")
+    except OSError:
+        pass
+
+
+VERDICT_COLOR = {u"누락": "#d32f2f", u"변경": "#e65100", u"추가": "#1565c0", u"정상": "#2e7d32"}
+
+
+def match_text(it):
+    """항목의 매칭 정보 (판정이 아니라 어떤 hunk 끼리 짝지었는지)."""
+    return {"pair": u"유사도 %.2f" % it["score"], "source": u"원본에만", "target": u"횡전개에만"}[it["type"]] \
+        if it["rule"] != u"-" else u"-"
 
 
 def render_report(r):
@@ -1414,8 +1466,6 @@ details{margin:4px 0}summary{cursor:pointer;color:#555}</style></head><body>"""]
     out.append(u"<p>%s &nbsp; 파일 %d개 &nbsp; 항목: %s</p>" % (
         chip(sm["worst"], sm["overall"], True), sm["files"],
         u" · ".join(u"%s %d" % (k, v) for k, v in sm["items"].items() if v) or u"-"))
-    if sm["no_ai_files"]:
-        out.append(u'<p class="noai">AI 검증 미수행 파일 %d개 - 규칙 기반 결과로 대체됨</p>' % sm["no_ai_files"])
     out.append(u"<table><tr><th></th><th>원본</th><th>횡전개</th></tr>")
     for key, title in (("label", u"건"), ("status", u"상태"), ("method", u"추출 방식"), ("repo", u"레포"),
                        ("files", u"변경 파일 수")):
@@ -1431,25 +1481,20 @@ details{margin:4px 0}summary{cursor:pointer;color:#555}</style></head><body>"""]
     if r["excluded"]:
         out.append(u'<div class="warn">제외된 파일 %d개: %s</div>' % (
             len(r["excluded"]), e(u", ".join(x["path"] for x in r["excluded"][:30]))))
-    out.append(u"<h2>파일별 판정</h2><table><tr><th>판정</th><th>파일</th><th>매칭 근거</th><th>AI</th></tr>")
+    out.append(u"<h2>파일별 판정</h2><table><tr><th>판정</th><th>파일</th><th>매칭 근거</th></tr>")
     for p in r["pairs"]:
-        out.append(u"<tr><td>%s</td><td>%s</td><td>%s</td><td%s>%s</td></tr>" % (
-            chip(p["final"]), e(pair_name(p)), e(p["basis"]),
-            u' class="noai"' if p["ai"]["status"] in ("failed", "partial") else u"", e(AI_STATUS[p["ai"]["status"]])))
+        out.append(u"<tr><td>%s</td><td>%s</td><td>%s</td></tr>" % (chip(p["final"]), e(pair_name(p)), e(p["basis"])))
     out.append(u"</table>")
     for p in r["pairs"]:
         out.append(u"<h2>%s %s</h2><p>원본: %s<br>횡전개: %s<br>근거: %s</p>" % (
             chip(p["final"]), e(pair_name(p)), e(p["source"]["path"] if p["source"] else u"-"),
             e(p["target"]["path"] if p["target"] else u"-"), e(p["basis"])))
-        if p["ai"]["status"] in ("failed", "partial"):
-            out.append(u'<p class="noai">%s: %s</p>' % (AI_STATUS[p["ai"]["status"]], e(p["ai"]["error"])))
         if p["ai"]["summary"]:
             out.append(u'<div class="sum">%s</div>' % e(p["ai"]["summary"]))
-        out.append(u"<table><tr><th>항목</th><th>판정</th><th>규칙</th><th>근거</th></tr>")
+        out.append(u"<table><tr><th>항목</th><th>판정 (AI)</th><th>매칭</th><th>근거 (AI)</th></tr>")
         for it in p["items"]:
-            out.append(u"<tr><td>%s</td><td>%s%s</td><td>%s %.2f</td><td>%s%s</td></tr>" % (
-                e(it["id"]), chip(it["final"]), u"" if it["ai"] else u' <span class="noai">(규칙)</span>',
-                e(it["rule"]), it["score"], e(it["reason"] or RULE_TEXT.get(it["rule"])),
+            out.append(u"<tr><td>%s</td><td>%s</td><td>%s</td><td>%s%s</td></tr>" % (
+                e(it["id"]), chip(it["final"]), e(match_text(it)), e(it["reason"]),
                 (u"<br>" + e(it["note"])) if it["note"] else u""))
         out.append(u"</table>")
         for it in p["items"]:
@@ -1536,7 +1581,7 @@ def diff_view(result, k):
                 if kind == "rep" and other is not None and me[1] in "+-" and other[1] == me[1]:
                     row[key + "x"] = _char_diff(me[2], other[2])
             view.append(row)
-        out.append({"id": it["id"], "final": it["final"], "rule": it["rule"], "score": it["score"],
+        out.append({"id": it["id"], "final": it["final"], "match": match_text(it), "score": it["score"],
                     "type": it["type"], "sh": sh["header"] if sh else None, "th": th["header"] if th else None,
                     "rows": view})
     return out
@@ -1582,8 +1627,8 @@ def _result(folder):
 def _run_job(fn):
     """오래 걸리는 작업(비교/AI)은 백그라운드로 돌리고 화면은 /api/job 으로 진행 상황을 본다."""
     jid = uuid.uuid4().hex
-    job = _jobs[jid] = {"msg": u"시작...", "frac": 0.0, "done": False, "error": None, "result": None,
-                        "cancel": threading.Event()}
+    job = _jobs[jid] = {"msg": u"시작...", "frac": 0.0, "done": False, "error": None, "error_kind": None,
+                        "result": None, "cancel": threading.Event()}
 
     def progress(msg, frac=None):
         job["msg"] = msg
@@ -1593,6 +1638,8 @@ def _run_job(fn):
     def run():
         try:
             job["result"] = fn(progress, job["cancel"])
+        except AIError as e:
+            job["error"], job["error_kind"] = u"%s" % e, "ai"
         except UserError as e:
             job["error"] = u"%s" % e
         except Exception as e:                       # noqa - 화면에 그대로 보여준다
@@ -1608,7 +1655,7 @@ def api_init(req):
     state = load_state()
     extra = [p for p in state.get("extra_repos", []) if os.path.exists(os.path.join(p, ".git"))]
     return {"repos": list(dict.fromkeys(extra + repos)), "state": state,
-            "defaults": {"ignore_id": s["ignore_id"], "use_ai": s["use_ai"], "exclude": s["exclude"]},
+            "defaults": {"ignore_id": s["ignore_id"], "exclude": s["exclude"]},
             "runs": [os.path.basename(p) for p in list_runs(30)], "output_dir": s["output_dir"],
             "settings_file": SETTINGS_FILE}
 
@@ -1646,8 +1693,15 @@ def api_review(req):
 
     def fn(progress, cancel):
         progress(u"AI 다시 검증 중... %s" % pair_name(r["pairs"][k]))
-        review_pair_ai(r, k, extra, _merged(r["options"]), cancel)
+        review_again(r, k, extra, _merged(r["options"]), cancel)
         return {"run": os.path.basename(r["folder"])}
+    return _run_job(fn)
+
+
+def api_ai_test(req):
+    def fn(progress, cancel):
+        check_ai()
+        return {"ok": True}
     return _run_job(fn)
 
 
@@ -1655,7 +1709,7 @@ def api_job(req):
     job = _jobs.get(req.get("job"))
     if job is None:
         raise UserError(u"작업을 찾을 수 없습니다.")
-    out = dict((k, job[k]) for k in ("msg", "frac", "done", "error", "result"))
+    out = dict((k, job[k]) for k in ("msg", "frac", "done", "error", "error_kind", "result"))
     if job["done"]:
         _jobs.pop(req.get("job"), None)
     return out
@@ -1689,9 +1743,8 @@ def api_prompts(req):
     r = _result(_run_path(req.get("run")))
     k = int(req.get("index", 0))
     ai = r["pairs"][k]["ai"]
-    prompts = ai.get("prompts") or [u for u, _ in build_prompts(r, k, r["options"].get("extra"), _merged(r["options"]))]
-    return {"system": SYSTEM_PROMPT, "prompts": prompts, "answers": ai.get("answers") or [],
-            "sent": bool(ai.get("prompts"))}
+    return {"system": SYSTEM_PROMPT, "prompts": ai.get("prompts") or [], "answers": ai.get("answers") or [],
+            "sent": True}
 
 
 def api_state(req):
@@ -1748,7 +1801,7 @@ def api_ping(req):
 API = {"init": api_init, "search": api_search, "plan": api_plan, "preview": api_preview,
        "compare": api_compare, "review": api_review, "job": api_job, "cancel": api_cancel,
        "result": api_result, "diffview": api_diffview, "prompts": api_prompts, "state": api_state,
-       "open": api_open, "pick_folder": api_pick_folder, "ping": api_ping}
+       "open": api_open, "pick_folder": api_pick_folder, "ping": api_ping, "ai_test": api_ai_test}
 
 
 def open_path(path):
