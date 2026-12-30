@@ -75,13 +75,20 @@ AI 에 보내기 전에 로컬에서 하는 일은 **어떤 hunk 끼리 같이 �
 
 ## 사내 AI API 연결 - 고칠 곳
 
-**`crossreview.py` 의 `call_llm(system_prompt, user_prompt)` 함수 하나만 고치면 됩니다** (파일에서 `★★★` 로 검색).
+**`crossreview.py` 에서 `★★★` 로 검색**하면 바로 나옵니다.
+
+```python
+AI_URL = ""          # API 주소
+AI_KEY = ""          # API 키
+AI_MODEL = ""        # 모델명
+```
+
+그 바로 아래 `call_llm(system_prompt, user_prompt)` 함수가 실제 호출 코드입니다.
 
 - 받는 것: 시스템 프롬프트(판정 기준), 사용자 프롬프트(파일 하나의 hunk 들)
 - 돌려줄 것: AI 응답 **문자열**
 - 실패 시: 예외를 던지면 됨 (재시도 · 타임아웃 · 로그 · 경고창은 바깥에서 처리)
-- 기본 구현은 OpenAI 호환 `chat/completions` 형식 예시입니다. `settings.json` 의 `ai_url`, `ai_model` 과
-  환경 변수 `AI_API_KEY`(이름은 `ai_api_key_env` 로 변경 가능)를 읽습니다. 사내 API 형식이 다르면
+- 기본 구현은 OpenAI 호환 `chat/completions` 형식입니다. 사내 API 형식이 다르면
   요청 body 를 만드는 부분과 응답에서 글자를 꺼내는 마지막 줄만 바꾸면 됩니다.
 - 판정 기준/응답 형식을 바꾸려면 바로 위의 `SYSTEM_PROMPT`, 응답 해석은 `parse_ai()` 입니다.
 
@@ -105,9 +112,7 @@ crossreview_out/<시각>_<원본ID>_vs_<횡전개ID>/
 | `fetch_before_search` | true | 검색 전 `git fetch` (레포당 5분에 한 번) |
 | `exclude` | `*.md`, `test/*` | 제외 패턴 기본값 |
 | `path_rules` / `content_rules` | [] | `{"side": "both\|source\|target", "from": 정규식, "to": 바꿀 값}` |
-| `hunk_match_threshold` / `identical_threshold` | 0.5 / 0.97 | 매칭 / 동일 기준 |
-| `ai_url` / `ai_model` | "" | 사내 AI API 주소 / 모델명 (`call_llm()` 기본 구현이 사용) |
-| `ai_api_key_env` | AI_API_KEY | API 키를 담은 환경 변수 이름 (키는 파일에 적지 않음) |
+| `hunk_match_threshold` | 0.5 | hunk 짝짓기 유사도 기준 |
 | `ai_timeout_sec` / `ai_retries` | 180 / 2 | 호출 1회 제한 시간 / 실패 시 재시도 횟수 |
 | `max_prompt_chars` | 30000 | 프롬프트 1회 최대 글자수 |
 | `bitbucket_url` / `bitbucket_token_env` | "" / BITBUCKET_TOKEN | PR 번호 API 조회용 (토큰은 환경 변수로) |

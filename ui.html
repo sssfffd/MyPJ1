@@ -10,8 +10,8 @@
   --add:#dcf5e3;--add-t:#0b5a22;--del:#ffe2e2;--del-t:#9b1c22;--hunk:#e9eef7;--pad:repeating-linear-gradient(135deg,transparent 0 6px,rgba(120,130,145,.08) 6px 12px);
   --miss:#ffeaa8;--miss-bar:#f59f00;--miss-t:#5b3d00;--x:#ff7a1a;--x-t:#fff;
   --warn:#fff3cd;--warn-t:#7a5200;--ok:#1a7f37;--bad:#cf222e;--sel:#e3edff;
-  --v-miss:#d1242f;--v-chg:#e0620d;--v-chk:#b98900;--v-add:#2f6feb;--v-ok:#1a7f37;
-  --v-miss-bg:#ffe4e4;--v-chg-bg:#ffead9;--v-chk-bg:#fff4cc;--v-add-bg:#e3edff;--v-ok-bg:#e3f6e8;
+  --v-miss:#d1242f;--v-chg:#e0620d;--v-add:#2f6feb;--v-ok:#1a7f37;
+  --v-miss-bg:#ffe4e4;--v-chg-bg:#ffead9;--v-add-bg:#e3edff;--v-ok-bg:#e3f6e8;
   --shadow:0 10px 34px rgba(15,25,40,.18);--card:0 1px 2px rgba(15,25,40,.06),0 2px 10px rgba(15,25,40,.04);
 }
 @media (prefers-color-scheme: dark){:root{
@@ -19,8 +19,8 @@
   --add:#123a22;--add-t:#8be9a8;--del:#4a1a1d;--del-t:#ffa3a3;--hunk:#1d2530;--pad:repeating-linear-gradient(135deg,transparent 0 6px,rgba(255,255,255,.04) 6px 12px);
   --miss:#4d3b08;--miss-bar:#f5b000;--miss-t:#ffe08a;--x:#ff8a2a;--x-t:#1a1000;
   --warn:#3a2f0b;--warn-t:#f0cf6b;--ok:#56d364;--bad:#ff7b72;--sel:#1b2a44;
-  --v-miss:#f85149;--v-chg:#f0883e;--v-chk:#d29922;--v-add:#58a6ff;--v-ok:#3fb950;
-  --v-miss-bg:#3d1618;--v-chg-bg:#3d2410;--v-chk-bg:#3a2f0b;--v-add-bg:#1a2742;--v-ok-bg:#12301c;
+  --v-miss:#f85149;--v-chg:#f0883e;--v-add:#58a6ff;--v-ok:#3fb950;
+  --v-miss-bg:#3d1618;--v-chg-bg:#3d2410;--v-add-bg:#1a2742;--v-ok-bg:#12301c;
   --shadow:0 10px 34px rgba(0,0,0,.5);--card:none;
 }}
 *{box-sizing:border-box}
@@ -48,13 +48,12 @@ textarea{resize:vertical;line-height:1.5}
 .chip.ok{color:var(--ok);border-color:var(--ok)}
 .chip.acc{color:var(--accent);border-color:var(--accent)}
 .chip.warn{background:var(--warn);color:var(--warn-t);border-color:transparent}
-.chip.bad{background:var(--bad);color:#fff;border-color:transparent}
 .spin{display:inline-block;width:12px;height:12px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;animation:sp .7s linear infinite;vertical-align:-2px}
 @keyframes sp{to{transform:rotate(360deg)}}
 .warnline{background:var(--warn);color:var(--warn-t);border-radius:6px;padding:3px 8px;font-size:12px;margin-top:4px}
 /* 판정 배지 */
 .vb{display:inline-block;font-size:11.5px;font-weight:700;border-radius:4px;padding:1px 7px;white-space:nowrap;color:#fff}
-.v-miss{--v:var(--v-miss);--vbg:var(--v-miss-bg)}.v-chg{--v:var(--v-chg);--vbg:var(--v-chg-bg)}.v-chk{--v:var(--v-chk);--vbg:var(--v-chk-bg)}
+.v-miss{--v:var(--v-miss);--vbg:var(--v-miss-bg)}.v-chg{--v:var(--v-chg);--vbg:var(--v-chg-bg)}
 .v-add{--v:var(--v-add);--vbg:var(--v-add-bg)}.v-ok{--v:var(--v-ok);--vbg:var(--v-ok-bg)}
 .vb{background:var(--v,#888)}
 
@@ -138,8 +137,6 @@ aside{width:290px;min-width:220px;border-right:1px solid var(--line);background:
 .item .nm{flex:1;min-width:0}
 .item .nm div{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:rtl;text-align:left}
 .item .nm .sub{color:var(--mute);font-size:11px}
-.item .ai{font-size:11px;color:var(--mute);white-space:nowrap}
-.item .ai.bad{color:var(--bad);font-weight:600}
 .commits{border-top:1px solid var(--line);max-height:30%;overflow:auto;padding:6px 10px;font-size:12px}
 .commits summary{cursor:pointer;color:var(--mute)}
 .commits ul{margin:4px 0 6px;padding-left:16px}
@@ -156,9 +153,6 @@ aside{width:290px;min-width:220px;border-right:1px solid var(--line);background:
 .doc{max-width:1040px;margin:0 auto 14px;background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px 24px;box-shadow:var(--card);font-size:14px;line-height:1.7}
 .doc .meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;color:var(--mute);font-size:12px;border-bottom:1px solid var(--line);padding-bottom:10px;margin-bottom:12px}
 .doc h3{font-size:15px;margin:16px 0 6px}
-.alert{border-radius:8px;padding:9px 14px;margin-bottom:12px;font-size:13px;background:var(--v-miss-bg);color:var(--v-miss);border:1px solid var(--v-miss)}
-.alert b{display:block}
-.alert.soft{background:var(--panel2);color:var(--mute);border-color:var(--line)}
 table.items{width:100%;border-collapse:collapse;font-size:13px}
 table.items th{text-align:left;font-size:12px;color:var(--mute);font-weight:600;border-bottom:1px solid var(--line);padding:4px 8px}
 table.items td{border-bottom:1px solid var(--line);padding:6px 8px;vertical-align:top;line-height:1.5}
@@ -168,7 +162,6 @@ table.items tr.it.cur td{background:var(--sel)}
 table.items td.id{font-weight:700;white-space:nowrap}
 table.items td.rule{white-space:nowrap;color:var(--mute);font-size:12px}
 table.items .note{display:block;color:var(--warn-t);font-size:12px}
-table.items .src{color:var(--mute);font-size:11px;margin-left:4px}
 .md p{margin:.45em 0}.md ul,.md ol{margin:.4em 0;padding-left:1.5em}.md li{margin:.2em 0}
 .md h2,.md h3,.md h4{margin:1em 0 .4em;line-height:1.35}.md h2{font-size:17px}.md h3{font-size:15px}.md h4{font-size:14px}
 .md code{font-family:Consolas,"D2Coding",ui-monospace,monospace;font-size:12.5px;background:var(--panel2);border:1px solid var(--line);border-radius:4px;padding:0 4px}
@@ -361,11 +354,11 @@ body.report #review{flex:1}
     <div class="body wrap" id="aaMsg"></div>
     <div class="mute" style="font-size:12px;line-height:1.7">
       확인할 곳<br>
+      · <b>crossreview.py</b> 의 <b>AI_URL</b> / <b>AI_KEY</b> / <b>AI_MODEL</b> (API 주소 · 키 · 모델)<br>
       · <b>crossreview.py</b> 의 <b>call_llm()</b> 함수 - 사내 AI API 를 호출하는 코드<br>
-      · <b>settings.json</b> 의 <b>ai_url</b> / <b>ai_model</b> / <b>ai_api_key_env</b> (⚙ 설정 파일)<br>
       · 호출 기록: 결과 폴더의 <b>_ai_failed</b> 폴더, <b>ai_history.log</b>
     </div>
-    <div class="row"><button id="aaSettings">⚙ 설정 파일 열기</button><button id="aaRetry">🔌 다시 연결 확인</button><button class="primary" id="aaClose">확인</button></div>
+    <div class="row"><button id="aaRetry">🔌 다시 연결 확인</button><button class="primary" id="aaClose">확인</button></div>
   </div>
 </div>
 
@@ -410,12 +403,11 @@ function aiAlert(msg) {                       // AI API 실패 -> 결과 대신 
 function failed(prefix, e) { if (e.kind === "ai") aiAlert(e.message); else showError(prefix + e.message); }
 function toast(msg) { var t = el("div", "toast", msg); document.body.appendChild(t); setTimeout(function () { t.remove(); }, 2500); }
 $("aaClose").onclick = function () { $("aiAlert").hidden = true; };
-$("aaSettings").onclick = function () { api("open", { what: "settings" }).catch(function (e) { showError(e.message); }); };
 function aiTest(btn) {
   var old = btn.textContent; btn.disabled = true; btn.textContent = "확인 중…";
   api("ai_test").then(function (d) { return pollJob(d.job); }).then(function () {
     $("aiAlert").hidden = true; toast("AI API 연결 정상");
-  }).catch(function (e) { e.kind === "ai" ? aiAlert(e.message) : showError(e.message); })
+  }).catch(function (e) { failed("", e); })
     .then(function () { btn.disabled = false; btn.textContent = old; updateStart(); });
 }
 $("btnAiTest").onclick = function () { aiTest($("btnAiTest")); };

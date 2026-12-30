@@ -78,15 +78,11 @@ DEFAULT_SETTINGS = {
         # {"side": "both", "from": "com\\.company\\.(a|b)\\.", "to": "com.company.X."},
     ],
     "hunk_match_threshold": 0.5,               # 이 이상이면 같은 변경으로 매칭
-    "identical_threshold": 0.97,               # 이 이상이면 '동일'
     "file_match_threshold": 0.6,               # 경로가 달라도 변경 내용이 이 이상 비슷하면 같은 파일로 매칭
     "cross_file_threshold": 0.75,              # 다른 파일로 옮겨간 변경 찾기
     "diff_context": 3,
 
-    # --- AI (call_llm() 이 사용. 사내 API 형식이 다르면 call_llm() 을 고친다) ---
-    "ai_url": "",                              # 예) http://ai.company.com/v1/chat/completions
-    "ai_model": "",                            # 예) company-llm
-    "ai_api_key_env": "AI_API_KEY",            # API 키를 담은 환경 변수 이름 (키를 이 파일에 적지 않는다)
+    # --- AI (API 주소/키/모델은 crossreview.py 의 AI_URL / AI_KEY / AI_MODEL) ---
     "max_prompt_chars": 30000,                 # 프롬프트 1회 최대 글자수 (시스템 프롬프트 포함). 넘으면 나눠서 보낸다
     "ai_timeout_sec": 180,
     "ai_retries": 2,                           # 실패 시 재시도 횟수
@@ -162,33 +158,35 @@ SYSTEM_PROMPT = u"""\
 """
 
 
+# ★★★ 사내 AI API 설정 - 여기만 바꾸면 된다 ★★★
+AI_URL = ""          # 예) "http://ai.company.com/v1/chat/completions"
+AI_KEY = ""          # API 키 (없으면 빈 문자열)
+AI_MODEL = ""        # 예) "company-llm"
+
+
 def call_llm(system_prompt, user_prompt):
-    """★★★ 사내 AI API 호출 - 환경에 맞게 이 함수만 고치면 된다. ★★★
+    """사내 AI API 호출. AI 응답 문자열을 돌려준다.
 
     받는 것 : system_prompt (판정 기준, 고정), user_prompt (파일 하나의 hunk 들)
     돌려줄 것: AI 응답 문자열 (SYSTEM_PROMPT 가 요구한 JSON 문자열)
-    실패하면 : 예외를 던진다 -> 재시도(settings.json ai_retries) 후에도 실패하면 비교를 중단하고 화면에 경고창.
-              타임아웃(ai_timeout_sec), 재시도, 호출 이력 로그는 바깥(ask_ai)에서 처리하므로 여기서는 호출만 한다.
+    실패하면 : 예외를 던진다 -> 재시도 후에도 실패하면 비교를 중단하고 화면에 경고창.
+              타임아웃, 재시도, 호출 이력 로그는 바깥(ask_ai)에서 처리하므로 여기서는 호출만 한다.
 
-    아래는 OpenAI 호환 chat/completions 형식 예시다. settings.json 의 ai_url / ai_model 과
-    환경 변수(ai_api_key_env, 기본 AI_API_KEY)를 읽는다. 사내 API 형식이 다르면 요청 body 와
-    응답에서 글자를 꺼내는 부분만 바꾸면 된다.
+    아래는 OpenAI 호환 chat/completions 형식이다. 사내 API 형식이 다르면
+    body 를 만드는 부분과 응답에서 글자를 꺼내는 마지막 줄만 바꾸면 된다.
     """
-    s = load_settings()
-    url = (s.get("ai_url") or "").strip()
-    if not url:
-        raise AIConfigError(u"AI API 주소가 설정되지 않았습니다 (settings.json 의 ai_url)")
+    if not AI_URL:
+        raise AIConfigError(u"AI API 주소가 비어 있습니다 (crossreview.py 의 AI_URL)")
     headers = {"Content-Type": "application/json"}
-    key = os.environ.get(s.get("ai_api_key_env") or "", "")
-    if key:
-        headers["Authorization"] = "Bearer " + key
-    body = {"model": s.get("ai_model") or "",
+    if AI_KEY:
+        headers["Authorization"] = "Bearer " + AI_KEY
+    body = {"model": AI_MODEL,
             "messages": [{"role": "system", "content": system_prompt},
                          {"role": "user", "content": user_prompt}],
             "temperature": 0}
-    req = urllib.request.Request(url, json.dumps(body).encode("utf-8"), headers)
+    req = urllib.request.Request(AI_URL, json.dumps(body).encode("utf-8"), headers)
     try:
-        with urllib.request.urlopen(req, timeout=float(s.get("ai_timeout_sec", 180))) as r:
+        with urllib.request.urlopen(req, timeout=float(load_settings().get("ai_timeout_sec", 180))) as r:
             data = json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise RuntimeError(u"HTTP %d %s" % (e.code, e.read()[:300].decode("utf-8", "replace")))
@@ -969,33 +967,27 @@ def match_files(fa, fb, na, nb, s):
 
 
 def match_hunks(sf, tf, na, nb, s):
-    """2차/3차: 같은 파일 안에서 위치(라인 번호) 무관 유사도로 hunk 를 짝짓는다 -> (항목 목록, 무시한 hunk 수)"""
+    """2차/3차: 같은 파일 안에서 위치(라인 번호) 무관 유사도로 hunk 를 짝짓는다 -> 항목 목록"""
     sh = sf["hunks"] if sf else []
     th = tf["hunks"] if tf else []
     ss = [hunk_sig(h, na) for h in sh]
     ts = [hunk_sig(h, nb) for h in th]
-    skip_s, skip_t = set(), set()
-    thr, same = s.get("hunk_match_threshold", 0.5), s.get("identical_threshold", 0.97)
-    scores = [(similarity(ss[i], ts[j], thr), i, j)
-              for i in range(len(sh)) if i not in skip_s for j in range(len(th)) if j not in skip_t]
+    thr = s.get("hunk_match_threshold", 0.5)
+    scores = [(similarity(ss[i], ts[j], thr), i, j) for i in range(len(sh)) for j in range(len(th))]
     matched = dict((i, (sc, j)) for sc, i, j in _greedy(scores, thr))
     used_t = set(j for sc, j in matched.values())
     items = []
     for i in range(len(sh)):
-        if i in skip_s:
-            continue
         if i in matched:
             sc, j = matched[i]
-            items.append({"type": "pair", "s": i, "t": j, "score": sc, "rule": u"동일" if sc >= same else u"유사"})
+            items.append({"type": "pair", "s": i, "t": j, "score": sc})
         else:
-            items.append({"type": "source", "s": i, "t": None, "score": 0.0, "rule": u"누락"})
-    for j in range(len(th)):
-        if j not in used_t and j not in skip_t:
-            items.append({"type": "target", "s": None, "t": j, "score": 0.0, "rule": u"추가"})
+            items.append({"type": "source", "s": i, "t": None, "score": 0.0})
+    items += [{"type": "target", "s": None, "t": j, "score": 0.0} for j in range(len(th)) if j not in used_t]
     for k, it in enumerate(items):
         it["id"] = {"pair": "P", "source": "S", "target": "T"}[it["type"]] + str(k + 1)
         it.update(ai=None, reason=u"", note=u"")
-    return items, len(skip_s) + len(skip_t)
+    return items
 
 
 SEVERITY = [u"누락", u"변경", u"추가", u"정상"]
@@ -1086,14 +1078,14 @@ def compare(src, dst, opts=None, progress=None, cancel=None):
     pairs = []
     for i, j, basis in match_files(fa, fb, na, nb, s):
         sf, tf = (fa[i] if i is not None else None), (fb[j] if j is not None else None)
-        items, _ = match_hunks(sf, tf, na, nb, s)
+        items = match_hunks(sf, tf, na, nb, s)
         if not items:                                    # 바이너리, 이름/권한만 바뀐 파일도 AI 가 판정
             binary = (sf and sf["binary"]) or (tf and tf["binary"])
             items = [{"id": "F1", "type": "pair" if sf and tf else ("source" if sf else "target"),
-                      "s": None, "t": None, "score": 0.0, "rule": u"-", "ai": None, "reason": u"",
+                      "s": None, "t": None, "score": 0.0, "ai": None, "reason": u"",
                       "note": u"바이너리 파일 - 내용 비교 불가" if binary else u"내용 변경 없음 (이름/권한 변경 등)"}]
         pairs.append({"source": sf, "target": tf, "basis": basis, "items": items,
-                      "ai": {"status": "pending", "summary": u"", "calls": 0}})
+                      "ai": {}})
     _cross_file(pairs, na, nb, s)
 
     def side(c, x):
@@ -1108,7 +1100,7 @@ def compare(src, dst, opts=None, progress=None, cancel=None):
     result = {"version": 3, "at": datetime.datetime.now().replace(microsecond=0).isoformat(" "),
               "source": side(src, A), "target": side(dst, B),
               "options": dict((k, s.get(k)) for k in ("ignore_id", "exclude", "extra",
-                                                       "hunk_match_threshold", "identical_threshold")),
+                                                       "hunk_match_threshold")),
               "excluded": excl, "pairs": pairs}
 
     try:
@@ -1309,7 +1301,7 @@ def ai_review(result, k, extra, s, cancel=None, log=None):
             summaries.append(parsed["summary"])
     for it in p["items"]:
         it["ai"], it["reason"] = verdicts[it["id"]]
-    return {"status": "done", "summary": u"\n\n".join(summaries), "calls": len(prompts), "extra": extra or u"",
+    return {"summary": u"\n\n".join(summaries), "calls": len(prompts), "extra": extra or u"",
             "prompts": [u for u, _ in prompts], "answers": answers,
             "at": datetime.datetime.now().replace(microsecond=0).isoformat(" ")}
 
@@ -1443,7 +1435,7 @@ VERDICT_COLOR = {u"누락": "#d32f2f", u"변경": "#e65100", u"추가": "#1565c0
 def match_text(it):
     """항목의 매칭 정보 (판정이 아니라 어떤 hunk 끼리 짝지었는지)."""
     return {"pair": u"유사도 %.2f" % it["score"], "source": u"원본에만", "target": u"횡전개에만"}[it["type"]] \
-        if it["rule"] != u"-" else u"-"
+        if it["s"] is not None or it["t"] is not None else u"-"
 
 
 def render_report(r):
@@ -1547,7 +1539,7 @@ def _char_diff(a, b):
 
 def diff_view(result, k):
     """파일 하나의 항목별 나란히 보기 데이터.
-    -> [{"id", "final", "rule", "score", "sh", "th", "rows": [{"l": [번호, 기호, 글자] | None, "r": ..., "lm", "rm", "lx", "rx"}]}]
+    -> [{"id", "final", "match", "score", "sh", "th", "rows": [{"l": [번호, 기호, 글자] | None, "r": ..., "lm", "rm", "lx", "rx"}]}]
        lm/rm: 상대편에 없는 변경(노랑), lx/rx: 달라진 글자 구간(주황)"""
     p = result["pairs"][k]
     s = dict(load_settings(), **dict((a, b) for a, b in result["options"].items() if b is not None))
@@ -1743,8 +1735,7 @@ def api_prompts(req):
     r = _result(_run_path(req.get("run")))
     k = int(req.get("index", 0))
     ai = r["pairs"][k]["ai"]
-    return {"system": SYSTEM_PROMPT, "prompts": ai.get("prompts") or [], "answers": ai.get("answers") or [],
-            "sent": True}
+    return {"system": SYSTEM_PROMPT, "prompts": ai.get("prompts") or [], "answers": ai.get("answers") or []}
 
 
 def api_state(req):
